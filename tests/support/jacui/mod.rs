@@ -18,6 +18,7 @@ use std::{
 pub enum Network {
     Bhae,
     Tdxhydro,
+    Hydrosheds,
 }
 
 impl Network {
@@ -25,6 +26,7 @@ impl Network {
         match self {
             Self::Bhae => "bhae",
             Self::Tdxhydro => "tdxhydro",
+            Self::Hydrosheds => "hydrosheds",
         }
     }
 }
@@ -151,7 +153,7 @@ fn fixture_file(root: &Path, recorded: &Path) -> Result<PathBuf> {
 pub fn verify(root: &Path) -> Result<()> {
     let root = root.canonicalize().context("Fixture directory missing")?;
     let mut files = BTreeMap::new();
-    for network in [Network::Bhae, Network::Tdxhydro] {
+    for network in [Network::Bhae, Network::Tdxhydro, Network::Hydrosheds] {
         for stage in Stage::All.stages() {
             let path = root
                 .join("expected")

@@ -1,0 +1,72 @@
+{
+  "step": "sample-minis",
+  "inputs": {
+    "mini_catchments": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/mini_catchments.fgb",
+      "sha256": "4434acde4846c30f96ebccade38a4589f466af1ae83ab6f554aec1b50eeee950"
+    },
+    "mini_segments": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/mini_segments.fgb",
+      "sha256": "70298304246273d16d0581716df0a33b80b1c73e931f3eaae7717a40cc0f5407"
+    },
+    "dem": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/dem.tif",
+      "sha256": "4b248a334afd6a1b8bf13b3d496b55ee6a073d7669f7442bfc085b494102bfb0"
+    },
+    "grid_catchments": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/grid_catchments.tif",
+      "sha256": "1a1320760f213722caffae59abd9020b8b2de552636d8ae27ea9c00a4483e7de"
+    },
+    "grid_segments": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/grid_segments.tif",
+      "sha256": "863824e39133bf175beb4eb0d3b36d1fd45964ce191326c3c6ae803a60e06f24"
+    },
+    "hand": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/hand.tif",
+      "sha256": "e8c8ba99a16ac58dc50fd2688ba68edd98bb9966387b6488192e0acd63c02b8b"
+    },
+    "ltnd": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/ltnd.tif",
+      "sha256": "cfe16a15f9a90337432b5600d6f2428429e16ea87cdd8716f4982d5744c3d8e8"
+    },
+    "hru": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/hru.tif",
+      "sha256": "be68579043c1ba6d3c550f27ee3fcaad17fdd559d9b1ca3c7f10df86ce7bd3c1"
+    }
+  },
+  "outputs": {
+    "sampled_minis": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/sampled_minis.csv",
+      "sha256": "e850e6fc9db6185e496307615122dbc715968998d1e0a4bdd15b74795a3f5dde"
+    },
+    "diagnostics": {
+      "hand": {
+        "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/nodata_hand.csv",
+        "sha256": "099ed82bbbc41a1ca5c4f8b23b423ba8781fc3098daae05e7bf42f4630712cef"
+      },
+      "ltnd": {
+        "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/nodata_ltnd.csv",
+        "sha256": "099ed82bbbc41a1ca5c4f8b23b423ba8781fc3098daae05e7bf42f4630712cef"
+      }
+    }
+  },
+  "parameters": {
+    "workers": 4,
+    "memory_limit_mb": 4096,
+    "io_slots": 2
+  },
+  "runtime": {
+    "ran_at": "2026-10-14 00:46",
+    "timezone": "+00:00",
+    "elapsed_time": {
+      "preparation": 2.701813853,
+      "processing": 3.21435398,
+      "finalizing": 0.003661138,
+      "total": 5.919829662
+    },
+    "workers_used": 4,
+    "peak_ram_usage_mib": 1599.79296875,
+    "peak_cpu_usage_percent": 277.1084289550781,
+    "cpu_time_seconds": 10.97
+  }
+}

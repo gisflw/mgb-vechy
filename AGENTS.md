@@ -20,7 +20,8 @@ do not collect stages in a shared `science` module.
 - `examples/jacui.rs`: developer entry point for fixture verification,
   candidate runs, and comparisons.
 - `tests/`: automated checks and scientific regression references.
-  `tests/regression/jacui/` holds the BHAE and TDXHydro dataset references.
+  `tests/regression/jacui/` holds the BHAE, TDXHydro, and HydroSHEDS dataset
+  references.
 - `docs/`: stable descriptions of frozen scientific behavior and data-file
   contracts.
 - `.dev/`: development documents for work being applied. Every document here

@@ -1,0 +1,56 @@
+{
+  "step": "terrain-products",
+  "inputs": {
+    "dem": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/dem.tif",
+      "sha256": "4b248a334afd6a1b8bf13b3d496b55ee6a073d7669f7442bfc085b494102bfb0"
+    },
+    "grid_catchments": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/grid_catchments.tif",
+      "sha256": "1a1320760f213722caffae59abd9020b8b2de552636d8ae27ea9c00a4483e7de"
+    },
+    "grid_segments": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/grid_segments.tif",
+      "sha256": "863824e39133bf175beb4eb0d3b36d1fd45964ce191326c3c6ae803a60e06f24"
+    }
+  },
+  "outputs": {
+    "hand": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/hand.tif",
+      "sha256": "e8c8ba99a16ac58dc50fd2688ba68edd98bb9966387b6488192e0acd63c02b8b"
+    },
+    "ltnd": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/ltnd.tif",
+      "sha256": "cfe16a15f9a90337432b5600d6f2428429e16ea87cdd8716f4982d5744c3d8e8"
+    },
+    "undrained_cells": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/undrained_cells.csv",
+      "sha256": "50c70f4db7d350ccf68d6afc4286d355fde06da59f6f13369eedaf0e8cb275dc"
+    }
+  },
+  "parameters": {
+    "direction_source": "dem",
+    "write_flow_direction": false,
+    "agree_sharp": 80.0,
+    "agree_smooth": 8.0,
+    "agree_buffer": 4,
+    "workers": 4,
+    "memory_limit_mb": 4096,
+    "routing_bytes_per_cell": 128,
+    "io_slots": 2
+  },
+  "runtime": {
+    "ran_at": "2026-10-14 00:46",
+    "timezone": "+00:00",
+    "elapsed_time": {
+      "preparation": 1.782234767,
+      "processing": 5.855690324,
+      "finalizing": 3.894197238,
+      "total": 11.53212341
+    },
+    "workers_used": 4,
+    "peak_ram_usage_mib": 2169.90625,
+    "peak_cpu_usage_percent": 429.7188720703125,
+    "cpu_time_seconds": 36.18
+  }
+}

@@ -24,7 +24,7 @@ use std::{
 
 fn fixture() -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
-    for network in ["bhae", "tdxhydro"] {
+    for network in ["bhae", "tdxhydro", "hydrosheds"] {
         let input = temp.path().join("input").join(network);
         let expected = temp.path().join("expected").join(network);
         fs::create_dir_all(&input).unwrap();
@@ -72,7 +72,7 @@ fn stage_manifests_detect_checksum_mismatch_and_unsafe_paths() {
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, b"abc").unwrap();
     let hash = format!("{:x}", Sha256::digest(b"abc"));
-    for network in ["bhae", "tdxhydro"] {
+    for network in ["bhae", "tdxhydro", "hydrosheds"] {
         let expected = temp.path().join("expected").join(network);
         fs::create_dir_all(&expected).unwrap();
         for stage in Stage::All.stages() {
@@ -158,6 +158,47 @@ fn commands_use_prepro_and_correct_upstream_and_outlet_order() {
         .collect();
     assert_eq!(outlets, ["640538827", "640543432", "640538824"]);
     assert!(roi.args.iter().any(|arg| arg == "--segments-source-crs"));
+    opts.network = Network::Hydrosheds;
+    let roi = invocation(temp.path(), &opts, Stage::DefineRoi).unwrap();
+    let value_after = |flag: &str| {
+        roi.args
+            .windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| pair[1].to_string_lossy().into_owned())
+    };
+    assert_eq!(
+        value_after("--catchments"),
+        Some(
+            temp.path()
+                .join("input/hydrosheds/catchments.fgb")
+                .display()
+                .to_string()
+        )
+    );
+    assert_eq!(
+        value_after("--segments"),
+        Some(
+            temp.path()
+                .join("input/hydrosheds/segments.fgb")
+                .display()
+                .to_string()
+        )
+    );
+    let outlets: Vec<_> = roi
+        .args
+        .windows(2)
+        .filter(|pair| pair[0] == "--outlet-id")
+        .map(|pair| pair[1].to_string_lossy().to_string())
+        .collect();
+    assert_eq!(outlets, ["19676926", "19676460", "19668898"]);
+    for (flag, expected) in [
+        ("--id-col", "id"),
+        ("--id-down-col", "id_down"),
+        ("--strahler-order-col", "strahler_order"),
+    ] {
+        assert_eq!(value_after(flag).as_deref(), Some(expected));
+    }
+    opts.network = Network::Tdxhydro;
     let aggregate = invocation(temp.path(), &opts, Stage::Aggregate).unwrap();
     for flag in [
         "--roi-catchments",
@@ -587,7 +628,7 @@ fn jacui_candidate_scientific_regression() {
         .expect("Set MGB_REGRESSION_COMMAND to the candidate executable path");
     let stage = std::env::var("JACUI_STAGE").unwrap_or_else(|_| "all".into());
     let stage = <Stage as clap::ValueEnum>::from_str(&stage, false).expect("Valid JACUI_STAGE");
-    for network in [Network::Bhae, Network::Tdxhydro] {
+    for network in [Network::Bhae, Network::Tdxhydro, Network::Hydrosheds] {
         let output = tempfile::tempdir().unwrap();
         let opts = RunOptions {
             network,

@@ -1,7 +1,8 @@
 # Jacui regression reference
 
-The scientific reference covers **Jacui / BHAE** and **Jacui / TDXHydro**,
-each with three ordered outlets. Large assets remain local and gitignored;
+The scientific reference covers **Jacui / BHAE**, **Jacui / TDXHydro**, and
+**Jacui / HydroSHEDS**, each with three ordered outlets. Large assets remain
+local and gitignored;
 the stage manifests carry the scientific parameters, input/output checksums,
 and runtime measurements.
 
@@ -34,10 +35,15 @@ Source and tests are available at commit
 | --- | --- | --- | --- |
 | BHAE | 171984, 420329, 178658 | 4,071 | 527 |
 | TDXHydro, region 610 | 640538827, 640543432, 640538824 | 4,351 | 546 |
+| HydroSHEDS | 19676926, 19676460, 19668898 | 38,631 | 500 |
 
 Outlet order maps to `sub` 3, 2, 1; later outlets take precedence in overlaps.
-Both cases use EPSG:4326, area threshold 60 km², length threshold 6 km,
+All three cases use EPSG:4326, area threshold 60 km², length threshold 6 km,
 DEM scale 0.01, and AGREE sharp/smooth/buffer values 80/8/4.
+HydroSHEDS uses the already clipped `scratch/analysis/output/jacui/hydrosheds`
+vectors as input, then applies the three listed outlets. Its baseline is
+captured from the current Rust implementation; it is not an independent
+historical reference.
 
 ## Fixture correction
 
@@ -79,7 +85,8 @@ cargo run --release --example jacui -- compare --network bhae \
   --stage all --output-dir tests/regression/jacui/runs/bhae-pipeline
 ```
 
-Repeat with `--network tdxhydro` and a fresh output directory.
+Repeat with `--network tdxhydro` or `--network hydrosheds` and a fresh output
+directory.
 Candidate commands take the form `<executable prefix> prepro <stage> ...`.
 Repeat `--command-arg` to supply prefix arguments without shell evaluation,
 for example `--command cargo --command-arg=run --command-arg=--release

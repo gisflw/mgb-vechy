@@ -47,7 +47,8 @@ filenames, units, and audit stage identifiers.
 
 ## Scientific references
 
-The [Jacui reference](tests/regression/jacui/README.md) covers BHAE and TDXHydro.
+The [Jacui reference](tests/regression/jacui/README.md) covers BHAE, TDXHydro,
+and HydroSHEDS.
 Large captured assets stay local. Rust tools verify checksums, run an external
 candidate, and compare decoded products; stage manifests record runtime and
 product checksums:

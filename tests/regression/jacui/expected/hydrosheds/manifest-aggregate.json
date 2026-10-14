@@ -1,0 +1,49 @@
+{
+  "step": "aggregate",
+  "inputs": {
+    "roi_catchments": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/roi_catchments.fgb",
+      "sha256": "5f29a3b3fd0409188f98d156062b3e3abacbc51b40068e9c3ea0ecc32e5dbff6"
+    },
+    "roi_segments": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/roi_segments.fgb",
+      "sha256": "44a602f7043e41d9c0c850678c6026deeee5fa449e654979057e970584a33d8e"
+    }
+  },
+  "outputs": {
+    "mini_catchments": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/mini_catchments.fgb",
+      "sha256": "4434acde4846c30f96ebccade38a4589f466af1ae83ab6f554aec1b50eeee950"
+    },
+    "mini_segments": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/mini_segments.fgb",
+      "sha256": "70298304246273d16d0581716df0a33b80b1c73e931f3eaae7717a40cc0f5407"
+    },
+    "source_to_mini": {
+      "path": "/workspace/mgb_builder/tests/regression/jacui/expected/hydrosheds/source_to_mini.csv",
+      "sha256": "29924cfbeddd59e429d7e2f753ee9b1f25400aa4909eb0f8ba768edaa5fe31ea"
+    }
+  },
+  "parameters": {
+    "uparea_min": 60.0,
+    "lmin": 6.0,
+    "workers": 4,
+    "memory_limit_mb": 4096,
+    "io_slots": 2,
+    "batch_size": 10000
+  },
+  "runtime": {
+    "ran_at": "2026-10-14 00:46",
+    "timezone": "+00:00",
+    "elapsed_time": {
+      "preparation": 0.210877215,
+      "processing": 4.340042136,
+      "finalizing": 0.024725079,
+      "total": 4.57564569
+    },
+    "workers_used": 4,
+    "peak_ram_usage_mib": 100.625,
+    "peak_cpu_usage_percent": 404.80963134765625,
+    "cpu_time_seconds": 17.32
+  }
+}
