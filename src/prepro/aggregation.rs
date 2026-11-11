@@ -554,52 +554,72 @@ fn plan(
             reach[*i] = Some(*rep);
         }
     }
-    loop {
-        let mut neighbors: BTreeMap<usize, BTreeSet<usize>> =
-            groups.keys().map(|i| (*i, BTreeSet::new())).collect();
-        for (i, target) in reduced.iter().enumerate() {
-            if let Some(target) = target
-                && let (Some(a), Some(b)) = (reach[i], reach[*target])
-                && a != b
-                && same_domain(a, b)
-            {
-                neighbors.get_mut(&a).unwrap().insert(b);
-                neighbors.get_mut(&b).unwrap().insert(a);
-            }
+    let mut neighbors: BTreeMap<usize, BTreeSet<usize>> =
+        groups.keys().map(|i| (*i, BTreeSet::new())).collect();
+    for (i, target) in reduced.iter().enumerate() {
+        if let Some(target) = target
+            && let (Some(a), Some(b)) = (reach[i], reach[*target])
+            && a != b
+            && same_domain(a, b)
+        {
+            neighbors.get_mut(&a).unwrap().insert(b);
+            neighbors.get_mut(&b).unwrap().insert(a);
         }
-        let pair = groups
-            .keys()
-            .filter(|i| lengths[i] < lmin)
-            .filter_map(|i| {
-                neighbors[i]
-                    .iter()
-                    .min_by(|a, b| {
-                        lengths[a]
-                            .total_cmp(&lengths[b])
-                            .then_with(|| ids[**a].key().cmp(&ids[**b].key()))
-                    })
-                    .map(|target| (*i, *target))
+    }
+    let mut short: BTreeSet<_> = groups
+        .keys()
+        .filter(|i| lengths[i] < lmin)
+        .map(|i| (ids[*i].key(), *i))
+        .collect();
+    let mut mergeable: BTreeSet<_> = short
+        .iter()
+        .filter(|(_, i)| !neighbors[i].is_empty())
+        .cloned()
+        .collect();
+    while let Some((_, source)) = mergeable.first() {
+        let source = *source;
+        let target = *neighbors[&source]
+            .iter()
+            .min_by(|a, b| {
+                lengths[a]
+                    .total_cmp(&lengths[b])
+                    .then_with(|| ids[**a].key().cmp(&ids[**b].key()))
             })
-            .min_by_key(|(i, _)| ids[*i].key());
-        let Some((source, target)) = pair else {
-            break;
-        };
+            .unwrap();
         let mut members = groups.remove(&source).unwrap();
         members.extend(groups.remove(&target).unwrap());
         let rep = representative([source, target].into_iter(), rows);
         let length = lengths.remove(&source).unwrap() + lengths.remove(&target).unwrap();
+        short.remove(&(ids[source].key(), source));
+        short.remove(&(ids[target].key(), target));
+        mergeable.remove(&(ids[source].key(), source));
+        mergeable.remove(&(ids[target].key(), target));
+        let mut adjacent = neighbors.remove(&source).unwrap();
+        adjacent.extend(neighbors.remove(&target).unwrap());
+        adjacent.remove(&source);
+        adjacent.remove(&target);
+        for neighbor in &adjacent {
+            let edges = neighbors.get_mut(neighbor).unwrap();
+            edges.remove(&source);
+            edges.remove(&target);
+            edges.insert(rep);
+        }
+        let has_neighbors = !adjacent.is_empty();
+        neighbors.insert(rep, adjacent);
         for i in &members {
             reach[*i] = Some(rep);
         }
         groups.insert(rep, members);
         lengths.insert(rep, length);
+        if length < lmin {
+            let key = (ids[rep].key(), rep);
+            short.insert(key.clone());
+            if has_neighbors {
+                mergeable.insert(key);
+            }
+        }
     }
-    let short: Vec<_> = groups
-        .keys()
-        .filter(|i| lengths[i] < lmin)
-        .copied()
-        .collect();
-    for rep in short {
+    for (_, rep) in short {
         for i in groups.remove(&rep).unwrap() {
             reach[i] = None;
         }
@@ -1068,19 +1088,49 @@ mod tests {
             &[10., 6., 6.],
             &[1; 3],
         );
-        let tied = plan(&rows, &rows, 0., 2., true)?;
-        assert_eq!(tied.catchment, [1, 0, 1]);
-        assert_eq!(
-            tied.attributes
-                .iter()
-                .map(|a| a.metrics[0])
-                .collect::<Vec<_>>(),
-            [2., 3.]
+        for collapse_chains in [false, true] {
+            let tied = plan(&rows, &rows, 0., 2., collapse_chains)?;
+            assert_eq!(tied.catchment, [1, 0, 1]);
+            assert_eq!(
+                tied.attributes
+                    .iter()
+                    .map(|a| a.metrics[0])
+                    .collect::<Vec<_>>(),
+                [2., 3.]
+            );
+            let plan = plan(&rows, &rows, 0., 3., collapse_chains)?;
+            // The mouth first joins string ID "10", then the remaining short head joins it.
+            assert_eq!(plan.catchment, [0, 0, 0]);
+            assert_eq!(plan.attributes[0].metrics[0], 5.);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn merging_updates_neighbors_and_keeps_threshold_equal_groups() -> Result<()> {
+        let rows = rows(
+            &[0, 1, 2, 10, 20, 30],
+            &[Some(1), None, Some(1), Some(1), Some(2), Some(2)],
+            &[1; 6],
+            &[0., 3., 0., 1., 1., 2.],
+            &[0.5, 10., 5., 6., 4., 3.],
+            &[2, 1, 1, 1, 1, 1],
         );
-        let plan = plan(&rows, &rows, 0., 3., true)?;
-        // The mouth first joins string ID "10". The remaining short head then joins the evolved group.
-        assert_eq!(plan.catchment, [0, 0, 0]);
-        assert_eq!(plan.attributes[0].metrics[0], 5.);
+        for collapse_chains in [false, true] {
+            let plan = plan(&rows, &rows, 0., 2., collapse_chains)?;
+            assert_eq!(plan.catchment, [1, 1, 0, 1, 0, 0]);
+            assert_eq!(
+                plan.reach,
+                [None, Some(1), Some(0), Some(1), Some(0), Some(0)]
+            );
+            assert_eq!(
+                plan.attributes
+                    .iter()
+                    .map(|a| a.metrics[0])
+                    .collect::<Vec<_>>(),
+                [3., 4.]
+            );
+        }
         Ok(())
     }
 
@@ -1094,11 +1144,13 @@ mod tests {
             &[10., 8., 6., 5.],
             &[1, 2, 1, 2],
         );
-        let plan = plan(&rows, &rows, 0., 1., true)?;
-        assert_eq!(plan.catchment[1], plan.catchment[0]);
-        assert_ne!(plan.catchment[2], plan.catchment[0]);
-        assert_ne!(plan.catchment[3], plan.catchment[0]);
-        assert_eq!(plan.reach[1], None);
+        for collapse_chains in [false, true] {
+            let plan = plan(&rows, &rows, 0., 1., collapse_chains)?;
+            assert_eq!(plan.catchment[1], plan.catchment[0]);
+            assert_ne!(plan.catchment[2], plan.catchment[0]);
+            assert_ne!(plan.catchment[3], plan.catchment[0]);
+            assert_eq!(plan.reach[1], None);
+        }
         Ok(())
     }
 
