@@ -83,7 +83,7 @@ surviving aggregation target in its `sub`.
 
 ```bash
 mgb prepro aggregate --roi-catchments output/roi_catchments.fgb \
-  --roi-segments output/roi_segments.fgb --uparea-min 60 --lmin 6 \
+  --roi-segments output/roi_segments.fgb --min-upstream-area 60 --min-reach-length 6 \
   --output-dir output
 ```
 

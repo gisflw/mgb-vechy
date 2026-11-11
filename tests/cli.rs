@@ -31,7 +31,7 @@ fn vector_stages_require_explicit_inputs_and_reject_invalid_flags() {
         vec!["prepro", "define-roi"],
         vec!["prepro", "aggregate"],
         vec!["prepro", "define-roi", "--workers=-1"],
-        vec!["prepro", "aggregate", "--lmin=invalid"],
+        vec!["prepro", "aggregate", "--min-reach-length=invalid"],
     ] {
         assert!(
             !Command::new(env!("CARGO_BIN_EXE_mgb"))

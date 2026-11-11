@@ -156,14 +156,14 @@ pub fn invocation(root: &Path, options: &RunOptions, stage: Stage) -> Result<Inv
         }
         Stage::Aggregate => {
             value(
-                "--uparea-min",
+                "--min-upstream-area",
                 parameters["uparea_min"]
                     .as_f64()
                     .context("Manifest uparea_min missing")?
                     .to_string(),
             );
             value(
-                "--lmin",
+                "--min-reach-length",
                 parameters["lmin"]
                     .as_f64()
                     .context("Manifest lmin missing")?

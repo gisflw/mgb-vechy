@@ -75,9 +75,9 @@ struct AggregationArgs {
     roi_segments: PathBuf,
     #[arg(long)]
     output_dir: PathBuf,
-    #[arg(long)]
+    #[arg(long = "min-upstream-area")]
     uparea_min: f64,
-    #[arg(long)]
+    #[arg(long = "min-reach-length")]
     lmin: f64,
     #[arg(long, default_value_t = 4)]
     workers: usize,

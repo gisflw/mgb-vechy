@@ -203,8 +203,8 @@ fn commands_use_prepro_and_correct_upstream_and_outlet_order() {
     for flag in [
         "--roi-catchments",
         "--roi-segments",
-        "--uparea-min",
-        "--lmin",
+        "--min-upstream-area",
+        "--min-reach-length",
         "--workers",
         "--memory-limit-mb",
     ] {
