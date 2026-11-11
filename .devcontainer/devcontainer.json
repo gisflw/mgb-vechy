@@ -1,4 +1,8 @@
 {
+  "remoteEnv": {
+    "SSH_AUTH_SOCK": ""
+  },
+  "postAttachCommand": "find /tmp -maxdepth 1 -type s -name 'vscode-ssh-auth-*.sock' -delete",
   "name": "mgb",
   "build": {
     "dockerfile": "Dockerfile",
