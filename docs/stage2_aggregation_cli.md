@@ -1,7 +1,8 @@
 # Stage 2: aggregate mini-basins
 
 Implemented by `mgb::prepro::aggregation::aggregate_roi_dataset` and
-`mgb prepro aggregate`, following the frozen scientific reference.
+`mgb prepro aggregate`. Enable `--collapse-chains` to follow the frozen
+scientific reference; initial chain collapse is disabled by default.
 
 Current stage name: `aggregate`.
 
@@ -17,6 +18,7 @@ source-to-mini mapping and deterministic mini topology. See the
 | `roi_segments.fgb` | Normalized network; matching CRS and source IDs, reach lengths, and topology. |
 | `uparea_min` | Required non-negative minimum eligible upstream area, in km². |
 | `lmin` | Required non-negative minimum evolving mini reach length, in km. |
+| `--collapse-chains` | Collapse linear chains before length-based aggregation; disabled by default. |
 
 Both inputs use the [ROI schema](stage1_roi_cli.md#outputs). IDs must be unique
 and match between catchments and segments.
@@ -24,7 +26,8 @@ and match between catchments and segments.
 ## Scientific behavior
 
 - Reaches with `upstream_area >= uparea_min` are eligible. Eligible topology
-  reconnects across excluded segments. Maximal linear chains collapse when
+  reconnects across excluded segments. Each eligible reach starts as a separate
+  group by default. With `--collapse-chains`, maximal linear chains collapse when
   the downstream eligible segment has one surviving upstream contributor and
   both share `sub` and `water_course`. Surviving confluences are boundaries.
 - A group's representative is the member with greatest upstream area, then

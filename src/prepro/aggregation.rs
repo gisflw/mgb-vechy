@@ -31,6 +31,7 @@ pub struct AggregationSpec {
     pub uparea_min: f64,
     /// Minimum evolving reach length in kilometres.
     pub lmin: f64,
+    pub collapse_chains: bool,
     pub workers: usize,
     /// Conservative application allocation budget, not a hard process RSS ceiling.
     pub memory_limit_mb: usize,
@@ -130,7 +131,13 @@ pub fn aggregate_roi_dataset_with_progress(
                 .all(|(a, b)| a.id == b.id),
         "ROI source IDs or ID types differ"
     );
-    let plan = plan(&segments.rows, &catchments.rows, spec.uparea_min, spec.lmin)?;
+    let plan = plan(
+        &segments.rows,
+        &catchments.rows,
+        spec.uparea_min,
+        spec.lmin,
+        spec.collapse_chains,
+    )?;
     let count = plan.attributes.len();
     let mut catchment_groups = vec![Vec::new(); count];
     let mut reach_groups = vec![Vec::new(); count];
@@ -462,6 +469,7 @@ fn plan(
     catchments: &[RoiAttributes],
     uparea_min: f64,
     lmin: f64,
+    collapse_chains: bool,
 ) -> Result<Plan> {
     let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
     let lookup: HashMap<_, _> = ids
@@ -513,6 +521,7 @@ fn plan(
     let mut parent: Vec<_> = (0..n).collect();
     for (i, target) in reduced.iter().copied().enumerate() {
         if let Some(target) = target
+            && collapse_chains
             && counts[target] == 1
             && same_domain(i, target)
         {
@@ -995,7 +1004,7 @@ mod tests {
             &[10., 6., 4., 2.],
             &[1, 1, 3, 1],
         );
-        let plan = plan(&rows, &rows, 0., 0.)?;
+        let plan = plan(&rows, &rows, 0., 0., true)?;
         assert_eq!(plan.catchment, [2, 1, 0, 1]);
         assert_eq!(
             plan.attributes
@@ -1021,7 +1030,7 @@ mod tests {
             &[10., 2., 8.],
             &[1; 3],
         );
-        let plan = plan(&rows, &rows, 5., 0.)?;
+        let plan = plan(&rows, &rows, 5., 0., true)?;
         assert_eq!(plan.catchment, [0, 0, 0]);
         assert_eq!(plan.reach, [Some(0), None, Some(0)]);
         assert_eq!(plan.attributes[0].metrics[0], 9.);
@@ -1041,7 +1050,9 @@ mod tests {
         let mut catchments = segments.clone();
         catchments[0].metrics = [70., 700., 10., 30.];
         catchments[1].metrics = [80., 800., 20., 20.];
-        let plan = plan(&segments, &catchments, 0., 1.)?;
+        let uncollapsed = plan(&segments, &catchments, 0., 1., false)?;
+        assert_eq!(uncollapsed.attributes.len(), 2);
+        let plan = plan(&segments, &catchments, 0., 1., true)?;
         assert_eq!(plan.attributes[0].metrics, [5., 300., 30., 30.]);
         assert_eq!(plan.catchment, [0, 0]);
         Ok(())
@@ -1057,7 +1068,7 @@ mod tests {
             &[10., 6., 6.],
             &[1; 3],
         );
-        let tied = plan(&rows, &rows, 0., 2.)?;
+        let tied = plan(&rows, &rows, 0., 2., true)?;
         assert_eq!(tied.catchment, [1, 0, 1]);
         assert_eq!(
             tied.attributes
@@ -1066,7 +1077,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [2., 3.]
         );
-        let plan = plan(&rows, &rows, 0., 3.)?;
+        let plan = plan(&rows, &rows, 0., 3., true)?;
         // The mouth first joins string ID "10". The remaining short head then joins the evolved group.
         assert_eq!(plan.catchment, [0, 0, 0]);
         assert_eq!(plan.attributes[0].metrics[0], 5.);
@@ -1083,7 +1094,7 @@ mod tests {
             &[10., 8., 6., 5.],
             &[1, 2, 1, 2],
         );
-        let plan = plan(&rows, &rows, 0., 1.)?;
+        let plan = plan(&rows, &rows, 0., 1., true)?;
         assert_eq!(plan.catchment[1], plan.catchment[0]);
         assert_ne!(plan.catchment[2], plan.catchment[0]);
         assert_ne!(plan.catchment[3], plan.catchment[0]);
@@ -1101,9 +1112,9 @@ mod tests {
             &[10., 1.],
             &[1, 2],
         );
-        assert!(plan(&rows, &rows, 20., 0.).is_err());
-        assert!(plan(&rows, &rows, 0., 0.5).is_err());
+        assert!(plan(&rows, &rows, 20., 0., true).is_err());
+        assert!(plan(&rows, &rows, 0., 0.5, true).is_err());
         rows[0].id_down = Some(rows[1].id.clone());
-        assert!(plan(&rows, &rows, 0., 0.).is_err());
+        assert!(plan(&rows, &rows, 0., 0., true).is_err());
     }
 }

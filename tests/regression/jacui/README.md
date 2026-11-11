@@ -73,6 +73,8 @@ cargo run --release --example jacui -- compare --network bhae \
 ```
 
 All stages work against the current Rust executable. `--stage all` (the default)
+uses `--collapse-chains` for aggregation when the reference manifest omits that
+setting, preserving the captured scientific behavior. The pipeline
 uses candidate upstream products throughout the full workflow. Use
 `--stage prepare` for preparation against captured mini vectors, or run the full
 pipeline for both networks:

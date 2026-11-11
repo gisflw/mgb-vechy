@@ -79,6 +79,8 @@ struct AggregationArgs {
     uparea_min: f64,
     #[arg(long = "min-reach-length")]
     lmin: f64,
+    #[arg(long)]
+    collapse_chains: bool,
     #[arg(long, default_value_t = 4)]
     workers: usize,
     #[arg(long, default_value_t = 4096)]
@@ -252,6 +254,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
                     output_dir: args.output_dir,
                     uparea_min: args.uparea_min,
                     lmin: args.lmin,
+                    collapse_chains: args.collapse_chains,
                     workers: args.workers,
                     memory_limit_mb: args.memory_limit_mb,
                 },

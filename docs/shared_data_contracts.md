@@ -2,6 +2,8 @@
 
 These contracts and the stage guides freeze the historical preprocessing
 behavior for the `mgb::prepro` implementation.
+Aggregation follows that reference with `--collapse-chains`; its default skips
+the initial chain collapse and retains the same subsequent merge rules.
 They are the stable behavioral and data-file reference across implementation
 changes. The scientific source/tests at reference commit
 `0e29ede1d2fbb729cbdffebb2eb5b13bebf231c0` resolve details; runtime mechanisms and

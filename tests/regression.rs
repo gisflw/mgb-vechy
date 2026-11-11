@@ -205,6 +205,7 @@ fn commands_use_prepro_and_correct_upstream_and_outlet_order() {
         "--roi-segments",
         "--min-upstream-area",
         "--min-reach-length",
+        "--collapse-chains",
         "--workers",
         "--memory-limit-mb",
     ] {

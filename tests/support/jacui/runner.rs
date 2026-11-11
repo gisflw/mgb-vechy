@@ -214,6 +214,14 @@ pub fn invocation(root: &Path, options: &RunOptions, stage: Stage) -> Result<Inv
     if let Some(io_slots) = options.io_slots {
         value("--io-slots", io_slots.to_string());
     }
+    if matches!(stage, Stage::Aggregate)
+        && parameters
+            .get("collapse_chains")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+    {
+        args.push(OsString::from("--collapse-chains"));
+    }
     args.extend([
         OsString::from("--output-dir"),
         options.output_dir.clone().into_os_string(),

@@ -31,6 +31,7 @@ fn geometry_union_centroids_and_worker_determinism() -> Result<()> {
         output_dir: temp.path().join("minis"),
         uparea_min: 0.,
         lmin: 0.,
+        collapse_chains: true,
         workers: 4,
         memory_limit_mb: 256,
     };
@@ -144,6 +145,7 @@ fn accepts_normalized_source_identifier_types() -> Result<()> {
             output_dir: temp.path().join("minis"),
             uparea_min: 0.,
             lmin: 0.,
+            collapse_chains: true,
             workers: 1,
             memory_limit_mb: 256,
         };
@@ -166,6 +168,7 @@ fn rejects_invalid_thresholds_without_products() -> Result<()> {
             output_dir: temp.path().join("bad-threshold"),
             uparea_min: threshold,
             lmin: 0.,
+            collapse_chains: true,
             workers: 1,
             memory_limit_mb: 256,
         };
@@ -265,6 +268,7 @@ fn geometric_union_preserves_summed_metrics_and_rejects_malformed_roi() -> Resul
         output_dir: temp.path().join("minis"),
         uparea_min: 0.,
         lmin: 0.,
+        collapse_chains: true,
         workers: 4,
         memory_limit_mb: 256,
     };
