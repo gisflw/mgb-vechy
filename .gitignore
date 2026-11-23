@@ -1,9 +1,6 @@
 # legacy files
 legacy/*
 
-# scratch files
-scratch/*
-
 # Local Jacui geospatial fixtures and generated regression runs.
 tests/regression/jacui/**/*.fgb
 tests/regression/jacui/**/*.tif
@@ -11,9 +8,11 @@ tests/regression/jacui/**/*.tif.*
 tests/regression/jacui/**/*.csv
 tests/regression/jacui/runs/
 
+# scratch files
+/scratch/
 /target/
-output/
-tmp/
+/output/
+/tmp/
 
 # Whole-source regression products and local benchmark runs.
 tests/regression/analysis/runs/
