@@ -637,6 +637,8 @@ pub fn list_crs(query: &CrsQuery) -> Vec<CrsEntry> {
 /// A coordinate transformer backed by the shared standalone engine.
 pub struct Transformer(terrio_crs::Transformer);
 impl Transformer {
+    /// Whether every horizontal coordinate passes through unchanged.
+    pub fn is_identity_2d(&self) -> bool { self.0.is_identity_2d() }
     /// Create a transformer with default coordinate-operation options.
     pub fn new(src: &SpatialRef, dst: &SpatialRef) -> Result<Self> {
         Self::with_options(src, dst, &TransformOptions::default())

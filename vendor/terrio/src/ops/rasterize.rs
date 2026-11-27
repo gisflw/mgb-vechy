@@ -331,6 +331,61 @@ pub(crate) fn burn_geometries<'a>(
     bufs.pop().unwrap_or_default()
 }
 
+/// Burn already selected geometries by reference into one typed, zero-initialized band.
+/// Uses the same shape preparation, clipping, traversal and merge rules as `rasterize`.
+pub fn burn_borrowed<'a>(
+    geometries: impl IntoIterator<Item = (&'a Geometry, f64)>,
+    geo_transform: [f64; 6],
+    size: (usize, usize),
+    dtype: DataType,
+    all_touched: bool,
+    merge: MergeAlg,
+) -> Result<RasterData> {
+    let [g0, g1, g2, g3, g4, g5] = geo_transform;
+    if g2 != 0.0
+        || g4 != 0.0
+        || !geo_transform.iter().all(|v| v.is_finite())
+        || g1 == 0.0
+        || g5 == 0.0
+    {
+        return Err(Error::InvalidArgument(
+            "burn grid must be finite and north-up".into(),
+        ));
+    }
+    let inv = [-g0 / g1, 1.0 / g1, -g3 / g5, 1.0 / g5];
+    let (mut values, mut shapes) = (Vec::new(), Vec::new());
+    for (g, value) in geometries {
+        if !value.is_finite() {
+            return Err(Error::InvalidArgument("burn value must be finite".into()));
+        }
+        values.push(vec![value]);
+        prepare_shape(g, merge, &inv, values.len() - 1, &mut shapes);
+    }
+    let n = size
+        .0
+        .checked_mul(size.1)
+        .ok_or_else(|| Error::InvalidArgument("burn grid overflow".into()))?;
+    macro_rules! draw {
+        ($t:ty,$variant:ident) => {{
+            let mut bufs = vec![vec![0 as $t; n]];
+            draw_shapes(&mut bufs, &values, &shapes, size, dtype, merge, all_touched);
+            RasterData::$variant(bufs.pop().unwrap_or_default())
+        }};
+    }
+    Ok(match dtype {
+        DataType::U8 => draw!(u8, U8),
+        DataType::I8 => draw!(i8, I8),
+        DataType::U16 => draw!(u16, U16),
+        DataType::I16 => draw!(i16, I16),
+        DataType::U32 => draw!(u32, U32),
+        DataType::I32 => draw!(i32, I32),
+        DataType::U64 => draw!(u64, U64),
+        DataType::I64 => draw!(i64, I64),
+        DataType::F32 => draw!(f32, F32),
+        DataType::F64 => draw!(f64, F64),
+    })
+}
+
 /// Draws `shapes` with their `values` into `bufs`, a buffer a band.
 fn draw_shapes<T: Pixel>(
     bufs: &mut [Vec<T>],
@@ -453,11 +508,27 @@ fn cast(v: f64, dtype: DataType) -> f64 {
 // Dense visited bits keep bounded raster windows fast and predictable in memory.
 // Large grids retain the sparse representation used by upstream.
 #[derive(Default)]
-struct PixelSet { cols: usize, rows: usize, row0: usize, bits: Option<Vec<u64>>, dirty: Vec<usize>, sparse: HashSet<u64> }
+struct PixelSet {
+    cols: usize,
+    rows: usize,
+    row0: usize,
+    bits: Option<Vec<u64>>,
+    dirty: Vec<usize>,
+    sparse: HashSet<u64>,
+}
 impl PixelSet {
     fn new(cols: usize, rows: usize, row0: usize) -> Self {
         let cells = cols.checked_mul(rows);
-        Self { cols, rows, row0, bits: cells.filter(|&n| n <= 1_048_576).map(|n| vec![0; n.div_ceil(64)]), dirty: Vec::new(), sparse: HashSet::new() }
+        Self {
+            cols,
+            rows,
+            row0,
+            bits: cells
+                .filter(|&n| n <= 1_048_576)
+                .map(|n| vec![0; n.div_ceil(64)]),
+            dirty: Vec::new(),
+            sparse: HashSet::new(),
+        }
     }
     fn index(&self, key: u64) -> Option<usize> {
         let row = ((key >> 32) as usize).checked_sub(self.row0)?;
@@ -465,18 +536,43 @@ impl PixelSet {
         (row < self.rows && col < self.cols).then_some(row * self.cols + col)
     }
     fn contains(&self, key: &u64) -> bool {
-        match &self.bits { Some(bits) => self.index(*key).is_some_and(|i| bits[i / 64] & (1 << (i % 64)) != 0), None => self.sparse.contains(key) }
+        match &self.bits {
+            Some(bits) => self
+                .index(*key)
+                .is_some_and(|i| bits[i / 64] & (1 << (i % 64)) != 0),
+            None => self.sparse.contains(key),
+        }
     }
     fn insert(&mut self, key: u64) {
         let index = self.index(key);
-        match &mut self.bits { Some(bits) => if let Some(i) = index { if bits[i / 64] == 0 { self.dirty.push(i / 64); } bits[i / 64] |= 1 << (i % 64); }, None => { self.sparse.insert(key); } }
+        match &mut self.bits {
+            Some(bits) => {
+                if let Some(i) = index {
+                    if bits[i / 64] == 0 {
+                        self.dirty.push(i / 64);
+                    }
+                    bits[i / 64] |= 1 << (i % 64);
+                }
+            }
+            None => {
+                self.sparse.insert(key);
+            }
+        }
     }
     fn clear(&mut self) {
-        if let Some(bits) = &mut self.bits { for word in self.dirty.drain(..) { bits[word] = 0; } }
+        if let Some(bits) = &mut self.bits {
+            for word in self.dirty.drain(..) {
+                bits[word] = 0;
+            }
+        }
         self.sparse.clear();
     }
-    fn contains_pair(&self, (y,x): (i32,i32)) -> bool { self.contains(&(((y as u64) << 32) | x as u32 as u64)) }
-    fn insert_pair(&mut self, (y,x): (i32,i32)) { self.insert(((y as u64) << 32) | x as u32 as u64); }
+    fn contains_pair(&self, (y, x): (i32, i32)) -> bool {
+        self.contains(&(((y as u64) << 32) | x as u32 as u64))
+    }
+    fn insert_pair(&mut self, (y, x): (i32, i32)) {
+        self.insert(((y as u64) << 32) | x as u32 as u64);
+    }
 }
 
 struct Burner<'a, T> {
@@ -932,7 +1028,113 @@ fn image_line_all_touched<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Par
 }
 
 /// GDAL's `GDALdllImageFilledPolygon`: even-odd scanline filling, pixel centres inside.
+// Maintain the scanline's active edges instead of rescanning every vertex for
+// every row. Intersection arithmetic and fill/tie rules remain those below.
 fn filled_polygon<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Parts, avoid_same: bool) {
+    if p.x.is_empty() || p.x.iter().chain(&p.y).any(|v| !v.is_finite()) {
+        return filled_polygon_reference(b, nx, ny, p, avoid_same);
+    }
+    let (mut low, mut high) = (p.y[0], p.y[0]);
+    for &y in &p.y[1..] {
+        low = low.min(y);
+        high = high.max(y);
+    }
+    let miny = (low.max(0.0) as i32).max(b.row0 as i32);
+    let maxy = (high.min((ny - 1) as f64) as i32).min((b.row0 + b.rows) as i32 - 1);
+    if miny > maxy {
+        return;
+    }
+    let rows = (maxy - miny + 1) as usize;
+    let mut starts = vec![Vec::<(usize, usize)>::new(); rows];
+    let mut horizontal = vec![Vec::<(i32, i32)>::new(); rows];
+    let mut offset = 0;
+    for &size in &p.sizes {
+        for i in offset..offset + size {
+            let (a, c) = if i == offset {
+                (offset + size - 1, offset)
+            } else {
+                (i - 1, i)
+            };
+            let (y1, y2) = (p.y[a], p.y[c]);
+            if y1 == y2 {
+                if p.x[a] <= p.x[c] {
+                    continue;
+                }
+                let y = (y1 - 0.5).round();
+                if y < miny as f64 || y > maxy as f64 || y + 0.5 != y1 {
+                    continue;
+                }
+                let (h1, h2) = ((p.x[c] + 0.5).floor(), (p.x[a] + 0.5).floor());
+                if h1 > (nx - 1) as f64 || h2 <= 0.0 {
+                    continue;
+                }
+                horizontal[(y as i32 - miny) as usize]
+                    .push((h1.max(0.0) as i32, h2.min(nx as f64) as i32));
+            } else {
+                let (a, c) = if y1 < y2 { (a, c) } else { (c, a) };
+                if p.y[c] < miny as f64 + 0.5 || p.y[a] > maxy as f64 + 0.5 {
+                    continue;
+                }
+                // Start conservatively; the original comparisons decide membership.
+                let first = ((p.y[a] - 0.5).floor().clamp(miny as f64, maxy as f64) as i32)
+                    .saturating_sub(1)
+                    .max(miny);
+                starts[(first - miny) as usize].push((a, c));
+            }
+        }
+        offset += size;
+    }
+    let mut active = Vec::<(usize, usize)>::new();
+    let mut ints = Vec::new();
+    let mut ints2 = Vec::new();
+    for y in miny..=maxy {
+        let row = (y - miny) as usize;
+        active.append(&mut starts[row]);
+        ints.clear();
+        ints2.clear();
+        let dy = y as f64 + 0.5;
+        active.retain(|&(a, c)| {
+            let (dy1, dy2) = (p.y[a], p.y[c]);
+            if dy >= dy2 {
+                return false;
+            }
+            if dy >= dy1 {
+                let (dx1, dx2) = (p.x[a], p.x[c]);
+                let intersect = ((dy - dy1) * (dx2 - dx1) / (dy2 - dy1) + dx1)
+                    .clamp(i32::MIN as f64, i32::MAX as f64);
+                ints.push((intersect + 0.5).floor() as i32);
+            }
+            true
+        });
+        for &(h1, h2) in &horizontal[row] {
+            if avoid_same {
+                ints2.extend([h1, h2]);
+            } else {
+                b.scanline(y, h1, h2 - 1);
+            }
+        }
+        ints.sort_unstable();
+        ints2.sort_unstable();
+        for pair in ints.as_chunks::<2>().0 {
+            if pair[0] <= nx - 1 && pair[1] > 0 {
+                b.scanline(y, pair[0], pair[1] - 1);
+            }
+        }
+        let mut i = 0;
+        for pair in ints2.as_chunks::<2>().0 {
+            if pair[0] <= nx - 1 && pair[1] > 0 {
+                while i + 1 < ints.len() && ints[i] < pair[0] {
+                    i += 2;
+                }
+                if i + 1 >= ints.len() || ints[i] != pair[0] {
+                    b.scanline(y, pair[0], pair[1] - 1);
+                }
+            }
+        }
+    }
+}
+
+fn filled_polygon_reference<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Parts, avoid_same: bool) {
     let n = p.x.len();
     if n == 0 {
         return;

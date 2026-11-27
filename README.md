@@ -16,6 +16,9 @@ native codec development packages are required.
 
 Vector inputs are FlatGeobuf and GeoPackage. Raster inputs are GeoTIFF/COG.
 ESRI FileGDB is no longer supported.
+The [spatial backend evaluation](docs/spatial_backend.md) records the selected
+libraries, supported files, and validation rules.
+
 ```bash
 cargo build --locked
 cargo run -- --help

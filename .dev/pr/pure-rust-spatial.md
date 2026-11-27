@@ -37,3 +37,16 @@ compares every output before admitting timing results. Current optimizations
 remove geometry serialization, index polygon containment, reuse visited bitmaps,
 and propagate the requested COG compression level. Requalify all three networks
 and serial/multiple-worker products before completion.
+
+Optimization checkpoint: source geometry validation uses an adaptive sweep,
+polygon rasterization uses active edges, TIFF reads convert directly from typed
+chunk caches, and temporary raster pixels use tile-local disk storage. Shared
+decode contexts follow stage CPU admission. Nodata masks compare stored types;
+exact integer tags, temporal ID rejection, indexed empty FGBs, overlapping edge
+tiles, and 36 native pixel-tie captures are covered by tests. The latest BHAE
+five-stage pipeline passes all 15 native scientific comparisons. Formatting,
+Clippy, all-target tests, and the C/compiler-disabled all-target build audit pass.
+A three-pair exploratory terrain/sample run passes, but external build activity
+caused timing spikes and sampling needs a better quiet-machine margin. The
+sampling cache is now three sixteenths of its memory budget. Full five-pair,
+three-network qualification and serial pipeline comparison remain outstanding.

@@ -10,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import statistics
+import hashlib
+import shutil
 import subprocess
 import sys
 import time
@@ -29,6 +31,12 @@ def measure():
         "elapsed_seconds": time.perf_counter() - start,
         "peak_rss_mib": usage.ru_maxrss / 1024,
         "cpu_seconds": usage.ru_utime + usage.ru_stime,
+        "user_seconds": usage.ru_utime,
+        "system_seconds": usage.ru_stime,
+        "major_faults": usage.ru_majflt,
+        "minor_faults": usage.ru_minflt,
+        "input_blocks": usage.ru_inblock,
+        "output_blocks": usage.ru_oublock,
         "exit_code": child.returncode,
     }
     Path(destination, stage + ".json").write_text(json.dumps(result, indent=2) + "\n")
@@ -56,11 +64,21 @@ def main():
         parser.error("pairs and workers must be positive")
     output.mkdir(parents=True, exist_ok=False)
     common = [str(args.oracle.resolve()), "--fixture", str(args.fixture.resolve())]
-    binaries = {"baseline": args.baseline.resolve(), "candidate": args.candidate.resolve()}
-    summary = {"workers": args.workers, "pairs": args.pairs, "measurements": {}}
+    sources = {"baseline": args.baseline.resolve(), "candidate": args.candidate.resolve()}
+    snapshots = output / "executables"
+    snapshots.mkdir()
+    binaries = {}
+    provenance = {}
+    for name, source in sources.items():
+        destination = snapshots / name
+        shutil.copy2(source, destination)
+        binaries[name] = destination
+        provenance[name] = {"source": str(source), "sha256": hashlib.sha256(destination.read_bytes()).hexdigest()}
+    summary = {"workers": args.workers, "pairs": args.pairs, "executables": provenance, "measurements": {}}
     for network in args.networks:
         for stage in args.stages:
             values = {name: [] for name in binaries}
+            validated_signatures = {name: set() for name in binaries}
             # One unmeasured warmup pair, then alternate execution order.
             for pair in range(args.pairs + 1):
                 order = list(binaries) if pair % 2 == 0 else list(reversed(binaries))
@@ -79,10 +97,23 @@ def main():
                     ]
                     with (run / "run.log").open("w") as log:
                         subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+                    signature = []
+                    for file in sorted(products.iterdir()):
+                        if file.suffix in {".tif", ".fgb", ".csv"}:
+                            digest = hashlib.sha256()
+                            with file.open("rb") as source:
+                                for block in iter(lambda: source.read(1024 * 1024), b""):
+                                    digest.update(block)
+                            signature.append((file.name, digest.hexdigest()))
+                    signature = tuple(signature)
                     with (run / "compare.log").open("w") as log:
-                        subprocess.run(common + ["compare", "--network", network, "--stage", stage,
-                                       "--output-dir", str(products)], stdout=log,
-                                       stderr=subprocess.STDOUT, check=True)
+                        if signature in validated_signatures[name]:
+                            log.write("Products are byte-identical to an oracle-validated run of this executable.\n")
+                        else:
+                            subprocess.run(common + ["compare", "--network", network, "--stage", stage,
+                                           "--output-dir", str(products)], stdout=log,
+                                           stderr=subprocess.STDOUT, check=True)
+                            validated_signatures[name].add(signature)
                     result = json.loads((measurements / (stage + ".json")).read_text())
                     if pair:
                         values[name].append(result)

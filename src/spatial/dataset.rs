@@ -24,6 +24,19 @@ impl Dataset {
     }
     pub fn open_ex<P: AsRef<Path>>(path: P, options: DatasetOptions<'_>) -> Result<Self> {
         let dataset = Self::open(path)?;
+        if let Some(threads) = options
+            .open_options
+            .into_iter()
+            .flatten()
+            .find_map(|option| {
+                option
+                    .split_once('=')
+                    .filter(|(key, _)| key.eq_ignore_ascii_case("NUM_THREADS"))
+                    .map(|(_, value)| value)
+            })
+        {
+            dataset.raster()?.set_decode_threads(threads.parse()?)?;
+        }
         if options.open_flags.0 {
             dataset.raster()?.make_writable()?;
         }
@@ -35,6 +48,13 @@ impl Dataset {
         } else {
             bail!("Expected a raster dataset")
         }
+    }
+    pub(crate) fn set_decode_context(
+        &self,
+        context: Option<terrio::ExecutionContext>,
+    ) -> Result<()> {
+        self.raster()?.set_decode_context(context);
+        Ok(())
     }
     fn vector(&self) -> Result<&VectorDataset> {
         if let Self::Vector(v) = self {

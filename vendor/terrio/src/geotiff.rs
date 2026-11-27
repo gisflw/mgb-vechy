@@ -1411,7 +1411,7 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
             let (tx, next, stop) = (tx.clone(), &next, &stop);
             // A thread that cannot be started (its stack not allocated) leaves the chunks to
             // the others, or to the caller.
-            let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+            let _ = std::thread::Builder::new().spawn_scoped(scope, crate::mgb_execution::inherit(move || {
                 #[cfg(test)]
                 let _live = LiveWorker::enter();
                 // A decoder that an earlier read left, else a new one. A thread that cannot
@@ -1436,7 +1436,9 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
                 while !stop.load(Ordering::Relaxed) {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&idx) = chunks.get(i) else { break };
-                    let r = decode_chunk(&mut d, codec, idx, limit, err);
+                    // Chunks already share the caller's worker budget. Keep codecs serial
+                    // inside each worker instead of adding a nested parallel decode.
+                    let r = crate::mgb_execution::with_serial(|| decode_chunk(&mut d, codec, idx, limit, err));
                     failed = r.is_err();
                     if tx.send(r).is_err() || failed {
                         break;
@@ -1446,7 +1448,7 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
                 if let (Some(p), false) = (pool, failed) {
                     p.give_back(ifd, d);
                 }
-            });
+            }));
         }
         drop(tx);
         let mut result = Ok(());

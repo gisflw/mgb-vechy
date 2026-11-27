@@ -21,6 +21,9 @@ pub mod OGRFieldType {
     pub const OFTString: u32 = 4;
     pub const OFTInteger64: u32 = 12;
     pub const OFTBinary: u32 = 8;
+    pub const OFTDate: u32 = 9;
+    pub const OFTTime: u32 = 10;
+    pub const OFTDateTime: u32 = 11;
 }
 #[allow(non_snake_case, non_upper_case_globals)]
 pub mod OGRwkbGeometryType {
@@ -39,6 +42,7 @@ pub enum FieldValue {
     Integer64(i64),
     Real(f64),
     Text(String),
+    Temporal(String),
     RealList(Vec<f64>),
     Binary(Vec<u8>),
 }
@@ -210,7 +214,9 @@ impl Geometry {
     }
     pub fn transform(&self, t: &CoordTransform) -> Result<Self> {
         let mut g = self.0.clone();
-        transform_geometry(&mut g, t)?;
+        if !t.is_identity() {
+            transform_geometry(&mut g, t)?;
+        }
         Ok(Self(g))
     }
     pub fn length(&self) -> f64 {
@@ -531,6 +537,7 @@ impl LayerState {
                         12 => ColumnType::Long,
                         2 => ColumnType::Double,
                         8 => ColumnType::Binary,
+                        9..=11 => ColumnType::DateTime,
                         _ => ColumnType::String,
                     }
                 };
@@ -586,6 +593,7 @@ impl geozero::GeozeroDatasource for Record<'_, '_> {
                         geozero::ColumnValue::Json(v)
                     }
                     FieldValue::Text(v) => geozero::ColumnValue::String(v),
+                    FieldValue::Temporal(v) => geozero::ColumnValue::DateTime(v),
                     FieldValue::Binary(v) => geozero::ColumnValue::Binary(v),
                     _ => {
                         return Err(geozero::error::GeozeroError::Property(
@@ -758,6 +766,7 @@ impl VectorDataset {
                     ColumnType::Double => (2, 0),
                     ColumnType::Json => (4, 4),
                     ColumnType::Binary => (8, 0),
+                    ColumnType::DateTime => (11, 0),
                     _ => (4, 0),
                 };
                 schema.fields.push(FieldDefn {
@@ -782,14 +791,20 @@ impl VectorDataset {
             .transpose()?;
         let name = h.name().unwrap_or("").to_owned();
         let indexed = h.index_node_size() > 0;
-        let count = h.features_count() as usize;
-        let index_size = if indexed {
+        let count = usize::try_from(h.features_count()).context("FlatGeobuf count overflow")?;
+        let end = reader.get_ref().metadata()?.len();
+        ensure!(
+            h.index_node_size() != 1,
+            "Invalid FlatGeobuf index node size"
+        );
+        ensure!(count as u64 <= end / 4, "Invalid FlatGeobuf feature count");
+        let index_size = if indexed && count > 0 {
             flatgeobuf::packed_r_tree::PackedRTree::index_size(count, h.index_node_size())
         } else {
             0
         };
         let feature_start = 12 + len as u64 + index_size as u64;
-        let end = reader.get_ref().metadata()?.len();
+        ensure!(feature_start <= end, "Truncated FlatGeobuf index");
         let mut offsets = Vec::with_capacity(count);
         if indexed && count > 0 {
             // Leaf offsets address physical records; read the packed index sequentially.
@@ -950,6 +965,9 @@ impl VectorDataset {
                         T::Integer64 => 12,
                         T::Real => 2,
                         T::Binary => 8,
+                        T::Date => 9,
+                        T::Time => 10,
+                        T::DateTime => 11,
                         _ => 4,
                     },
                     subtype: match ty.subtype {
@@ -1025,6 +1043,9 @@ impl VectorDataset {
                         12 => T::Integer64,
                         2 => T::Real,
                         8 => T::Binary,
+                        9 => T::Date,
+                        10 => T::Time,
+                        11 => T::DateTime,
                         _ => T::String,
                     },
                     subtype: if f.subtype == 1 { S::Boolean } else { S::None },
@@ -1052,6 +1073,9 @@ impl VectorDataset {
                             Some(FieldValue::Integer64(v)) => wbvector::FieldValue::Integer(*v),
                             Some(FieldValue::Real(v)) => wbvector::FieldValue::Float(*v),
                             Some(FieldValue::Text(v)) => wbvector::FieldValue::Text(v.clone()),
+                            Some(FieldValue::Temporal(v)) => {
+                                wbvector::FieldValue::DateTime(v.clone())
+                            }
                             Some(FieldValue::Binary(v)) => wbvector::FieldValue::Blob(v.clone()),
                             _ => wbvector::FieldValue::Null,
                         })
@@ -1113,6 +1137,8 @@ fn read_properties(
                 pos += n;
                 if c.type_() == ColumnType::Binary {
                     FieldValue::Binary(data.to_vec())
+                } else if c.type_() == ColumnType::DateTime {
+                    FieldValue::Temporal(std::str::from_utf8(data)?.into())
                 } else {
                     FieldValue::Text(std::str::from_utf8(data)?.into())
                 }
@@ -1179,6 +1205,17 @@ fn decode_geometry(g: flatgeobuf::Geometry<'_>, ty: FgbType) -> Result<WGeometry
         FgbType::LineString => WGeometry::LineString(coords),
         FgbType::MultiPoint => WGeometry::MultiPoint(coords),
         FgbType::Polygon => {
+            if g.ends().is_none_or(|ends| ends.len() <= 1) {
+                ensure!(
+                    g.ends()
+                        .is_none_or(|ends| ends.is_empty() || ends.get(0) as usize == coords.len()),
+                    "Invalid geometry end"
+                );
+                return Ok(WGeometry::Polygon {
+                    exterior: Ring(coords),
+                    interiors: vec![],
+                });
+            }
             let mut rings = parts()?.into_iter();
             WGeometry::Polygon {
                 exterior: Ring(rings.next().unwrap_or_default()),
@@ -1239,9 +1276,13 @@ fn wb_feature(f: wbvector::Feature, schema: &Defn, fid: u64, ignore: bool) -> Fe
             wbvector::FieldValue::Integer(v) => Some(FieldValue::Integer64(v)),
             wbvector::FieldValue::Boolean(v) => Some(FieldValue::Integer(i32::from(v))),
             wbvector::FieldValue::Float(v) => Some(FieldValue::Real(v)),
-            wbvector::FieldValue::Text(v)
-            | wbvector::FieldValue::Date(v)
-            | wbvector::FieldValue::DateTime(v) => Some(FieldValue::Text(v)),
+            wbvector::FieldValue::Text(v) if matches!(schema.fields[i].ty, 9..=11) => {
+                Some(FieldValue::Temporal(v))
+            }
+            wbvector::FieldValue::Text(v) => Some(FieldValue::Text(v)),
+            wbvector::FieldValue::Date(v) | wbvector::FieldValue::DateTime(v) => {
+                Some(FieldValue::Temporal(v))
+            }
             wbvector::FieldValue::Blob(v) => Some(FieldValue::Binary(v)),
             wbvector::FieldValue::Null => None,
         })

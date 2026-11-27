@@ -26,6 +26,10 @@ pub(crate) struct MaskImage {
     lsb_first: bool,
     offsets: Vec<u64>,
     counts: Vec<u64>,
+    cache_handle: u64,
+}
+impl Drop for MaskImage {
+    fn drop(&mut self) { crate::block_cache::remove_handle(self.cache_handle); }
 }
 
 /// The integer values of the tags of one IFD, and the offset of the next.
@@ -166,6 +170,7 @@ pub(crate) fn find_masks<R: Read + Seek>(f: &mut R) -> Result<Vec<MaskImage>> {
             lsb_first: first(266) == Some(2),
             offsets: offsets.to_vec(),
             counts: counts.to_vec(),
+            cache_handle: crate::block_cache::new_handle(),
         });
     }
     Ok(out)
@@ -270,6 +275,22 @@ pub(crate) fn read_mask<R: Read + Seek>(f: &mut R, m: &MaskImage, window: (usize
             if count == 0 {
                 continue;
             }
+            let cells = bw.checked_mul(bh).unwrap_or(usize::MAX);
+            let cacheable = cells <= 1_048_576 && cells as u64 + 64 <= crate::block_cache::max_bytes() && u32::try_from(idx).is_ok();
+            let (x0, y0) = (bx * bw, by * bh);
+            let mut place = |pixels: &[u8]| {
+                let (left, right) = (x0.max(x), (x0 + bw).min(x + w).min(m.width));
+                for r in y0.max(y)..(y0 + bh).min(y + h).min(m.height) {
+                    let from = (r - y0) * bw + left - x0;
+                    let to = (r - y) * w + left - x;
+                    out[to..to + right - left].copy_from_slice(&pixels[from..from + right - left]);
+                }
+            };
+            if cacheable && let Some(cached) = crate::block_cache::get(m.cache_handle, 0, idx as u32)
+                && let tiff::decoder::DecodingResult::U8(pixels) = &cached.samples {
+                place(pixels);
+                continue;
+            }
             f.seek(SeekFrom::Start(off))?;
             // The buffer grows as bytes arrive: a corrupt byte count allocates no more than the
             // file holds, and a chunk the file does not hold whole is an error, as before.
@@ -279,6 +300,26 @@ pub(crate) fn read_mask<R: Read + Seek>(f: &mut R, m: &MaskImage, window: (usize
                 return Err(Error::InvalidData(format!("TIFF mask chunk {idx}: {} bytes, {count} expected", raw.len())));
             }
             let bits = decompress(raw, m.compression, size)?;
+            if cacheable {
+                let mut pixels = vec![0; cells];
+                const fn table(lsb:bool)->[[u8;8];256] {
+                    let mut values=[[0;8];256];let mut byte=0;
+                    while byte<256 {let mut bit=0;while bit<8 {values[byte][bit]=if (byte >> if lsb {bit}else{7-bit})&1 !=0 {255}else{0};bit+=1;}byte+=1;}
+                    values
+                }
+                static MSB:[[u8;8];256]=table(false);
+                static LSB:[[u8;8];256]=table(true);
+                let lookup=if m.lsb_first {&LSB}else{&MSB};
+                for (r,row) in pixels.chunks_exact_mut(bw).enumerate() {
+                    for (c,dst) in row.chunks_mut(8).enumerate() {
+                        let value=bits.get(r*row_bytes+c).copied().unwrap_or(0);
+                        dst.copy_from_slice(&lookup[value as usize][..dst.len()]);
+                    }
+                }
+                place(&pixels);
+                crate::block_cache::insert(m.cache_handle, 0, idx as u32, tiff::decoder::DecodingResult::U8(pixels), (bw,bh));
+                continue;
+            }
             let (x0, y0) = (bx * bw, by * bh);
             for r in y0.max(y)..(y0 + bh).min(y + h).min(m.height) {
                 let line = (r - y0) * row_bytes;
@@ -414,6 +455,7 @@ mod tests {
             lsb_first: false,
             offsets: vec![0],
             counts: vec![count],
+            cache_handle: crate::block_cache::new_handle(),
         }
     }
 

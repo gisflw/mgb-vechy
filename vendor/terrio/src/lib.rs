@@ -352,7 +352,7 @@ pub use drivers::vector::xlsx_options::{XlsxColumnWidth, XlsxFieldTypes, XlsxHea
 #[cfg(feature = "zarr")]
 pub use drivers::zarr::ZarrArray;
 pub use error::{Error, Result};
-pub use float_read::FloatReadOptions;
+pub use float_read::{FloatReadOptions, stored_nodata_mask, converted_nodata_mask};
 /// The `ndarray` crate, of the version terrio's array views of raster pixels use.
 #[cfg(feature = "ndarray")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ndarray")))]

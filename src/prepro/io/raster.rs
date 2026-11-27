@@ -49,10 +49,27 @@ pub(crate) fn read(source: &Dataset, window: Window) -> Result<RasterBlock> {
     let band = source.rasterband(1)?;
     let position = (window.x as isize, window.y as isize);
     let size = (window.width, window.height);
-    Ok(RasterBlock {
-        values: band.read_as(position, size, size, None)?,
-        mask: band.open_mask_band()?.read_as(position, size, size, None)?,
-    })
+    let values = band.read_as::<f64>(position, size, size, None)?;
+    let flags = band.mask_flags()?;
+    // All of these stored types are represented exactly in the f64 read buffer.
+    // Retain typed source-mask reads for 64-bit integer sentinels.
+    let mask = if flags.is_nodata()
+        && !matches!(
+            band.band_type(),
+            crate::spatial::raster::GdalDataType::Int64
+                | crate::spatial::raster::GdalDataType::UInt64
+        )
+        && let Some(nodata) = band.no_data_value()
+    {
+        Buffer::new(
+            size,
+            terrio::converted_nodata_mask(values.data(), band.band_type().terrio(), nodata)?
+                .unwrap_or_else(|| vec![255; size.0 * size.1]),
+        )
+    } else {
+        band.open_mask_band()?.read_as(position, size, size, None)?
+    };
+    Ok(RasterBlock { values, mask })
 }
 
 pub(crate) struct CellAreas {

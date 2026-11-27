@@ -137,10 +137,9 @@ pub struct CoordTransform {
 }
 impl CoordTransform {
     pub fn new(source: &SpatialRef, target: &SpatialRef) -> Result<Self> {
-        Ok(Self {
-            inner: terrio::with_serial(|| terrio::crs::Transformer::new(&source.0, &target.0))?,
-            identity: source == target,
-        })
+        let inner = terrio::with_serial(|| terrio::crs::Transformer::new(&source.0, &target.0))?;
+        let identity = inner.is_identity_2d();
+        Ok(Self { inner, identity })
     }
     pub fn is_identity(&self) -> bool {
         self.identity

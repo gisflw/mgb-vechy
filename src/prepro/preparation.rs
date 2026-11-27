@@ -448,7 +448,7 @@ fn burn<T: GdalType + Copy>(
     touched: bool,
     occupancy: bool,
 ) -> Result<Vec<T>> {
-    let geometries: Vec<_> = hits.iter().rev().map(|&i| index.burns[i].clone()).collect();
+    let geometries: Vec<_> = hits.iter().rev().map(|&i| &index.burns[i]).collect();
     let labels: Vec<_> = hits
         .iter()
         .rev()

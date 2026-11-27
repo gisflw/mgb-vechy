@@ -720,3 +720,31 @@ mod tests {
         assert!(same(&last, &[f32::NAN, f32::NAN, 4_294_967_294.0, 2.0]));
     }
 }
+
+/// Derive GDAL-compatible nodata validity from stored sample values. Exact TIFF
+/// integer nodata takes precedence over rounded floating-point metadata.
+pub fn stored_nodata_mask(data:&RasterData,nodata:f64,integer_nodata:Option<i128>)->Option<Vec<u8>> {
+    fn mask<T:Cast>(values:&[T],nodata:f64,integer:Option<i128>)->Option<Vec<u8>> {
+        if matches!(T::DT,crate::DataType::I64|crate::DataType::U64) && let Some(integer)=integer {
+            return Some(values.iter().map(|&v|if v.equals_integer(integer){0}else{255}).collect());
+        }
+        T::nodata_in_range(nodata).then(||values.iter().map(|&v|if v.is_nodata(nodata){0}else{255}).collect())
+    }
+    with_data!(data, values=>mask(values,nodata,integer_nodata))
+}
+
+/// Derive nodata validity after an exact conversion to doubles. Sixty-four-bit
+/// integers require `stored_nodata_mask` before conversion, to retain exact values.
+pub fn converted_nodata_mask(values:&[f64],stored_type:crate::DataType,nodata:f64)->Result<Option<Vec<u8>>> {
+    fn mask<T:Sample>(values:&[f64],nodata:f64,cast:impl Fn(f64)->T)->Option<Vec<u8>> {
+        T::nodata_in_range(nodata).then(||values.iter().map(|&v|if cast(v).is_nodata(nodata){0}else{255}).collect())
+    }
+    macro_rules! converted {($t:ty)=>{mask(values,nodata,|value|value as $t)};}
+    Ok(match stored_type {
+        crate::DataType::U8=>converted!(u8),crate::DataType::I8=>converted!(i8),
+        crate::DataType::U16=>converted!(u16),crate::DataType::I16=>converted!(i16),
+        crate::DataType::U32=>converted!(u32),crate::DataType::I32=>converted!(i32),
+        crate::DataType::F32=>converted!(f32),crate::DataType::F64=>converted!(f64),
+        _=>return Err(Error::InvalidArgument("64-bit integer nodata must be compared before conversion".into())),
+    })
+}

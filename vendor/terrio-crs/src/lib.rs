@@ -2254,6 +2254,7 @@ pub struct Transformer {
     cartesian_src: Option<Def>,
     cartesian_dst: Option<Def>,
     identity: bool,
+    null_geographic: bool,
     route: route::Route,
     best_route: std::sync::OnceLock<route::Route>,
     bounds_reverse_route: std::sync::OnceLock<route::Route>,
@@ -2648,10 +2649,13 @@ impl Transformer {
         });
         let src_horizontal = s.horizontal();
         let identity = src.same_as(dst) && motion.is_none();
+        let null_geographic = motion.is_none() && !has_heights && !opts.only_best
+            && s.same_geographic_coordinates(&d) && route.is_null();
         let wgs84_to_web_mercator = web_mercator_to_wgs84(dst, src);
         let web_mercator_to_wgs84 = web_mercator_to_wgs84(src, dst);
         Ok(Self {
             identity,
+            null_geographic,
             src_ref: src.clone(),
             dst_ref: dst.clone(),
             src: s,
@@ -2701,7 +2705,7 @@ impl Transformer {
             let (x, y, _) = self.transform_at(x, y, 0.0, self.time)?;
             return Ok((x, y));
         }
-        if self.identity {
+        if self.identity || self.null_geographic {
             return Ok((x, y));
         }
         let (x, y, _) = self.transform_2d(x, y, 0.0, self.time)?;
@@ -2784,8 +2788,9 @@ impl Transformer {
     }
 
     /// Whether [`transform`](Self::transform) returns every point as it is.
-    fn is_identity_2d(&self) -> bool {
-        self.identity && self.cartesian_src.is_none() && self.cartesian_dst.is_none()
+    /// Whether horizontal coordinates pass through unchanged for every point.
+    pub fn is_identity_2d(&self) -> bool {
+        (self.identity || self.null_geographic) && self.cartesian_src.is_none() && self.cartesian_dst.is_none()
     }
 
     /// The transformer of the other direction, from this one's target CRS to its source CRS,

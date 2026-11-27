@@ -59,3 +59,9 @@ pub(crate) fn selected_pool() -> Option<Option<Arc<rayon::ThreadPool>>> {
         Selected::Pool(key) => Some(key.get().and_then(Weak::upgrade)),
     })
 }
+
+/// Carry the caller's scoped execution choice into a short-lived decoder thread.
+pub(crate) fn inherit<R>(operation: impl FnOnce() -> R) -> impl FnOnce() -> R {
+    let selected = SELECTED.with(|value| value.borrow().clone());
+    move || enter(selected, operation)
+}

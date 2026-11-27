@@ -498,3 +498,6 @@ features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
 ]
+
+[dependencies.zefiro]
+version = "=1.0.0"

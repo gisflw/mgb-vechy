@@ -1714,11 +1714,12 @@ pub(crate) fn mask_image(mask: &[u8], cols: usize, rows: usize, block: (usize, u
             if y >= rows {
                 break;
             }
-            for c in 0..chunk_w {
-                let x = x0 + c;
-                if x < cols && mask[y * cols + x] != 0 {
-                    buf[r * row_bytes + c / 8] |= 0x80 >> (c % 8);
-                }
+            let valid_w=chunk_w.min(cols-x0);
+            let source=&mask[y*cols+x0..y*cols+x0+valid_w];
+            for (c,pixels) in source.chunks(8).enumerate() {
+                let mut byte=0;
+                for (bit,&pixel) in pixels.iter().enumerate() {byte|=u8::from(pixel!=0) << (7-bit);}
+                buf[r*row_bytes+c]=byte;
             }
         }
         let valid = (chunk_w.min(cols - x0), h.min(rows - y0));

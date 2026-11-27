@@ -574,6 +574,17 @@ impl Route {
         }
     }
 
+    /// Every possible operation leaves horizontal angular coordinates unchanged.
+    pub(crate) fn is_null(&self) -> bool {
+        match &self.kind {
+            Kind::Same => true,
+            Kind::List(legs) => !legs.is_empty() && legs.iter().all(|l| l.op.steps.is_empty()),
+            Kind::Chains { chains, ballpark } => (!chains.is_empty() || ballpark.is_some())
+                && chains.iter().all(|c| c.legs.iter().all(|l| l.op.steps.is_empty())),
+            Kind::Hub => self.src_ops.iter().chain(&self.dst_ops).all(|op| op.steps.is_empty()),
+        }
+    }
+
     /// Whether this route represents an unchanged datum.
     pub fn same_datum(&self) -> bool {
         matches!(self.kind, Kind::Same)

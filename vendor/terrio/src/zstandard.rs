@@ -26,7 +26,10 @@ pub(crate) fn read_limit(max: usize) -> usize {
 
 /// The error of a stream decompressing to more than `limit` bytes.
 fn too_long(limit: usize) -> Error {
-    Error::new(ErrorKind::InvalidData, format!("Zstandard: decompresses to more than {limit} bytes"))
+    Error::new(
+        ErrorKind::InvalidData,
+        format!("Zstandard: decompresses to more than {limit} bytes"),
+    )
 }
 
 #[cfg(all(feature = "libzstd", not(target_family = "wasm")))]
@@ -43,7 +46,9 @@ mod libzstd {
     #[cfg_attr(not(feature = "pointcloud"), allow(dead_code))]
     pub(crate) fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        zstd::stream::read::Decoder::with_buffer(data)?.take((limit as u64).saturating_add(1)).read_to_end(&mut out)?;
+        zstd::stream::read::Decoder::with_buffer(data)?
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(&mut out)?;
         if out.len() > limit {
             return Err(too_long(limit));
         }
@@ -54,13 +59,18 @@ mod libzstd {
     /// skipped, as [`super::pure::frames`]: the rest is not decoded.
     pub(crate) fn frames(data: &[u8], max: usize) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        zstd::stream::read::Decoder::with_buffer(data)?.take(max as u64).read_to_end(&mut out)?;
+        zstd::stream::read::Decoder::with_buffer(data)?
+            .take(max as u64)
+            .read_to_end(&mut out)?;
         Ok(out)
     }
 }
 
 /// `zrip`, used without `libzstd`, and in WebAssembly.
-#[cfg_attr(all(feature = "libzstd", not(target_family = "wasm")), allow(dead_code))]
+#[cfg_attr(
+    all(feature = "libzstd", not(target_family = "wasm")),
+    allow(dead_code)
+)]
 pub(crate) mod pure {
     use super::*;
     use zrip::DecompressError;
@@ -68,8 +78,13 @@ pub(crate) mod pure {
     /// Compresses `data` at `level`: 0 is zstd's default, 3, and `zrip` writes levels -7 to 4, so a
     /// higher level writes level 4.
     pub(crate) fn compress(data: &[u8], level: i32) -> Result<Vec<u8>> {
-        let level = if level == 0 { 3 } else { level.clamp(zrip::MIN_LEVEL, zrip::MAX_LEVEL) };
-        zrip::compress(data, level).map_err(|e| Error::new(ErrorKind::InvalidInput, format!("Zstandard: {e}")))
+        let level = if level == 0 {
+            3
+        } else {
+            level.clamp(zrip::MIN_LEVEL, zrip::MAX_LEVEL)
+        };
+        zrip::compress(data, level)
+            .map_err(|e| Error::new(ErrorKind::InvalidInput, format!("Zstandard: {e}")))
     }
 
     /// Decompresses every frame of `data`, to at most `limit` bytes (more is an error).
@@ -85,10 +100,27 @@ pub(crate) mod pure {
     /// a stream decoding to more is decoded again as a stream, up to `max` bytes, the rest not
     /// decoded.
     pub(crate) fn frames(data: &[u8], max: usize) -> Result<Vec<u8>> {
+        // A bounded one-shot decoder for ordinary TIFF tiles. Retain the streaming
+        // path below for prefixes, oversized/unknown bounds, and codec failures.
+        if let Ok(bound) = zefiro::Decoder::decompressed_bound(data)
+            && bound <= max as u64
+            && bound <= 16 << 20
+        {
+            let mut out = Vec::new();
+            if out.try_reserve_exact(bound as usize).is_ok()
+                && zefiro::Decoder::new()
+                    .decompress_into_vec(data, &mut out)
+                    .is_ok()
+            {
+                return Ok(out);
+            }
+        }
         match zrip::decompress_with_limit(data, max) {
             Err(DecompressError::OutputTooSmall) => {
                 let mut out = Vec::new();
-                zrip::FrameDecoder::with_limit(data, read_limit(max)).take(max as u64).read_to_end(&mut out)?;
+                zrip::FrameDecoder::with_limit(data, read_limit(max))
+                    .take(max as u64)
+                    .read_to_end(&mut out)?;
                 Ok(out)
             }
             r => r.map_err(invalid),
@@ -113,13 +145,20 @@ mod tests {
     }
 
     fn data(n: usize, seed: u32) -> Vec<u8> {
-        (0..n as u32).map(|i| (i.wrapping_mul(seed) >> 3) as u8).collect()
+        (0..n as u32)
+            .map(|i| (i.wrapping_mul(seed) >> 3) as u8)
+            .collect()
     }
 
     #[test]
     fn frames_are_read_one_after_another() {
         let (a, b) = (data(100_000, 31), data(70_000, 97));
-        let stream = [pure::compress(&a, 3).unwrap(), skippable(9), pure::compress(&b, 3).unwrap()].concat();
+        let stream = [
+            pure::compress(&a, 3).unwrap(),
+            skippable(9),
+            pure::compress(&b, 3).unwrap(),
+        ]
+        .concat();
         let both = [a.clone(), b.clone()].concat();
         assert_eq!(pure::decompress(&stream, both.len()).unwrap(), both);
         assert_eq!(decompress(&stream, both.len()).unwrap(), both);
@@ -143,7 +182,10 @@ mod tests {
         // 64 MiB of zeros in a few kilobytes.
         let bomb = pure::compress(&vec![0; 64 << 20], 3).unwrap();
         assert!(bomb.len() < 1 << 20);
-        for e in [pure::decompress(&bomb, 1 << 20).unwrap_err(), decompress(&bomb, 1 << 20).unwrap_err()] {
+        for e in [
+            pure::decompress(&bomb, 1 << 20).unwrap_err(),
+            decompress(&bomb, 1 << 20).unwrap_err(),
+        ] {
             assert!(e.to_string().contains("more than 1048576 bytes"), "{e}");
         }
         assert_eq!(decompress(&bomb, 64 << 20).unwrap().len(), 64 << 20);
@@ -155,10 +197,17 @@ mod tests {
     #[test]
     fn frames_decode_no_further_than_their_bound() {
         // 64 MiB of zeros, then a second frame, in a few kilobytes.
-        let bomb = [pure::compress(&vec![0; 64 << 20], 3).unwrap(), pure::compress(&[1; 100], 3).unwrap()].concat();
+        let bomb = [
+            pure::compress(&vec![0; 64 << 20], 3).unwrap(),
+            pure::compress(&[1; 100], 3).unwrap(),
+        ]
+        .concat();
         assert!(bomb.len() < 1 << 20);
         for max in [0, 1, 4096, 1 << 20] {
-            for (decoder, out) in [("in use", frames(&bomb, max).unwrap()), ("zrip", pure::frames(&bomb, max).unwrap())] {
+            for (decoder, out) in [
+                ("in use", frames(&bomb, max).unwrap()),
+                ("zrip", pure::frames(&bomb, max).unwrap()),
+            ] {
                 assert_eq!(out.len(), max, "{decoder}");
                 assert!(out.iter().all(|&b| b == 0), "{decoder}");
             }
@@ -177,7 +226,12 @@ mod tests {
         }
         let p = pure::compress(&a, 9).unwrap();
         assert_eq!(libzstd::decompress(&p, a.len()).unwrap(), a);
-        let mixed = [libzstd::compress(&a, 9).unwrap(), skippable(3), pure::compress(&b, 9).unwrap()].concat();
+        let mixed = [
+            libzstd::compress(&a, 9).unwrap(),
+            skippable(3),
+            pure::compress(&b, 9).unwrap(),
+        ]
+        .concat();
         let both = [a, b].concat();
         assert_eq!(pure::decompress(&mixed, both.len()).unwrap(), both);
         assert_eq!(libzstd::decompress(&mixed, both.len()).unwrap(), both);

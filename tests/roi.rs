@@ -266,3 +266,47 @@ fn collisions_bad_fields_layers_crs_and_budget_preserve_existing_data() -> Resul
     assert_eq!(roi.source_count, 4);
     Ok(())
 }
+
+#[test]
+fn temporal_identifiers_are_rejected_before_selection() -> Result<()> {
+    use spatial::{
+        DriverManager,
+        crs::SpatialRef,
+        vector::{FieldDefn, LayerOptions},
+    };
+    for (extension, ty) in [
+        ("fgb", OGRFieldType::OFTDateTime),
+        ("gpkg", OGRFieldType::OFTDate),
+        ("gpkg", OGRFieldType::OFTDateTime),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let mut spec = spec(temp.path());
+        spec.catchments = temp.path().join(format!("catchments.{extension}"));
+        spec.segments = temp.path().join(format!("segments.{extension}"));
+        for (path, geometry_type) in [(&spec.catchments, 3), (&spec.segments, 2)] {
+            let mut dataset = DriverManager::get_driver_by_name(if extension == "fgb" {
+                "FlatGeobuf"
+            } else {
+                "GPKG"
+            })?
+            .create_vector_only(path)?;
+            let layer = dataset.create_layer(LayerOptions {
+                name: "sources",
+                srs: Some(&SpatialRef::from_epsg(4326)?),
+                ty: geometry_type,
+                options: None,
+            })?;
+            for name in ["ID", "ID_DOWN"] {
+                FieldDefn::new(name, ty)?.add_to_layer(&layer)?;
+            }
+            FieldDefn::new("STRAHLER_ORDER", OGRFieldType::OFTReal)?.add_to_layer(&layer)?;
+            dataset.flush_cache()?;
+        }
+        let error = format!("{:#}", define_roi_dataset(&spec).unwrap_err());
+        assert!(
+            error.contains("IDs must be integer, real, or string values"),
+            "{extension} {ty}: {error}"
+        );
+    }
+    Ok(())
+}

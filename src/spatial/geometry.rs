@@ -2,10 +2,8 @@
 use anyhow::{Context, Result, ensure};
 use geo::{BoundingRect, Centroid, Contains, CoordsIter, Intersects, Relate};
 use rstar::{AABB, RTree, RTreeObject};
-use std::{
-    collections::{BTreeSet, HashSet},
-    sync::OnceLock,
-};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::{collections::BTreeSet, sync::OnceLock};
 use wkt::TryFromWkt;
 
 #[derive(Clone, Debug)]
@@ -318,7 +316,7 @@ fn union_lines(lines: &[&geo::LineString<f64>]) -> Vec<geo::LineString<f64>> {
             });
         }
     }
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut out = Vec::new();
     let mut path = Vec::new();
     let mut previous = None;
@@ -445,6 +443,62 @@ fn valid_ring(ring: &geo::LineString<f64>) -> bool {
     if distinct.len() < 3 {
         return false;
     }
+    let mut sum = [0., 0.];
+    let mut lower = [f64::INFINITY; 2];
+    let mut upper = [f64::NEG_INFINITY; 2];
+    let bounds: Vec<_> = edges
+        .iter()
+        .map(|e| {
+            let lo = [e.start.x.min(e.end.x), e.start.y.min(e.end.y)];
+            let hi = [e.start.x.max(e.end.x), e.start.y.max(e.end.y)];
+            for k in 0..2 {
+                sum[k] += hi[k] - lo[k];
+                lower[k] = lower[k].min(lo[k]);
+                upper[k] = upper[k].max(hi[k]);
+            }
+            (lo, hi)
+        })
+        .collect();
+    let density = |k: usize| {
+        if upper[k] > lower[k] {
+            sum[k] / (upper[k] - lower[k])
+        } else {
+            f64::INFINITY
+        }
+    };
+    let axis = usize::from(density(1) < density(0));
+    let other = 1 - axis;
+    let mut order: Vec<_> = (0..edges.len()).collect();
+    order.sort_unstable_by(|&i, &j| bounds[i].0[axis].total_cmp(&bounds[j].0[axis]));
+    let mut candidates = 0usize;
+    for (position, &i) in order.iter().enumerate() {
+        for &j in &order[position + 1..] {
+            if bounds[j].0[axis] > bounds[i].1[axis] {
+                break;
+            }
+            candidates += 1;
+            // Retain the indexed bound for adversarial or dense coordinate ranges.
+            if candidates > edges.len().saturating_mul(64) {
+                return valid_ring_indexed(&edges);
+            }
+            if bounds[i].1[other] < bounds[j].0[other] || bounds[j].1[other] < bounds[i].0[other] {
+                continue;
+            }
+            let (a, b) = (edges[i], edges[j]);
+            let adjacent = i.abs_diff(j) == 1 || i.min(j) == 0 && i.max(j) + 1 == edges.len();
+            if adjacent {
+                if matches!(geo::line_intersection::line_intersection(a,b),Some(geo::line_intersection::LineIntersection::Collinear{intersection}) if intersection.start!=intersection.end)
+                {
+                    return false;
+                }
+            } else if a.intersects(&b) {
+                return false;
+            }
+        }
+    }
+    true
+}
+fn valid_ring_indexed(edges: &[geo::Line<f64>]) -> bool {
     let index = RTree::bulk_load(
         edges
             .iter()
@@ -487,6 +541,7 @@ fn valid_polygon(p: &geo::Polygon<f64>) -> bool {
     }
     let outer = geo::Polygon::new(p.exterior().clone(), vec![]);
     let outer = PreparedGeometry::from(&outer);
+    let mut contacts = HashMap::default();
     for (i, hole) in p.interiors().iter().enumerate() {
         let hole = geo::Polygon::new(hole.clone(), vec![]);
         let relation = outer.relate(&hole);
@@ -496,7 +551,10 @@ fn valid_polygon(p: &geo::Polygon<f64>) -> bool {
         {
             return false;
         }
-        for other in &p.interiors()[i + 1..] {
+        if relation.get(CoordPos::OnBoundary, CoordPos::OnBoundary) == Dimensions::ZeroDimensional {
+            ring_contacts(p.exterior(), hole.exterior(), 0, i + 1, &mut contacts);
+        }
+        for (j, other) in p.interiors().iter().enumerate().skip(i + 1) {
             let other = geo::Polygon::new(other.clone(), vec![]);
             let relation = hole.relate(&other);
             if relation.get(CoordPos::Inside, CoordPos::Inside) == Dimensions::TwoDimensional
@@ -505,9 +563,69 @@ fn valid_polygon(p: &geo::Polygon<f64>) -> bool {
             {
                 return false;
             }
+            if relation.get(CoordPos::OnBoundary, CoordPos::OnBoundary)
+                == Dimensions::ZeroDimensional
+            {
+                ring_contacts(
+                    hole.exterior(),
+                    other.exterior(),
+                    i + 1,
+                    j + 1,
+                    &mut contacts,
+                );
+            }
+        }
+    }
+    // A cycle of ring/contact incidences disconnects the polygon interior.
+    let mut parents: Vec<_> = (0..=p.interiors().len()).collect();
+    fn root(parents: &mut [usize], mut node: usize) -> usize {
+        while parents[node] != node {
+            parents[node] = parents[parents[node]];
+            node = parents[node];
+        }
+        node
+    }
+    for rings in contacts.into_values() {
+        let node = parents.len();
+        parents.push(node);
+        for ring in rings {
+            let a = root(&mut parents, node);
+            let b = root(&mut parents, ring);
+            if a == b {
+                return false;
+            }
+            parents[b] = a;
         }
     }
     true
+}
+fn ring_contacts(
+    a: &geo::LineString<f64>,
+    b: &geo::LineString<f64>,
+    ai: usize,
+    bi: usize,
+    contacts: &mut HashMap<(u64, u64), Vec<usize>>,
+) {
+    let index = RTree::bulk_load(
+        a.lines()
+            .map(|line| Entry {
+                bounds: line_bounds(line),
+                value: line,
+            })
+            .collect(),
+    );
+    for line in b.lines() {
+        for hit in index.locate_in_envelope_intersecting(line_bounds(line)) {
+            add_intersections(hit.value, line, |point| {
+                let rings = contacts.entry(key(point)).or_default();
+                for i in [ai, bi] {
+                    if !rings.contains(&i) {
+                        rings.push(i);
+                    }
+                }
+            });
+        }
+    }
 }
 fn valid_geometry(g: &geo::Geometry<f64>) -> bool {
     match g {
@@ -555,7 +673,6 @@ fn valid_geometry(g: &geo::Geometry<f64>) -> bool {
 /// fixed-precision overlay would remove and that matter to exact topology.
 fn union_polygons(polygons: &[&geo::Polygon<f64>]) -> Result<geo::MultiPolygon<f64>> {
     use geo::{Area, LinesIter, Orient, indexed::IntervalTreeMultiPolygon};
-    use std::collections::HashMap;
     let polygons: Vec<_> = polygons
         .iter()
         .map(|p| p.orient(geo::orient::Direction::Default))
@@ -577,8 +694,8 @@ fn union_polygons(polygons: &[&geo::Polygon<f64>]) -> Result<geo::MultiPolygon<f
         .map(|p| IntervalTreeMultiPolygon::new(&geo::MultiPolygon(vec![p.clone()])))
         .collect();
     // Cancel exactly shared interior edges before constructing the noding index.
-    let mut originals = HashMap::new();
-    let mut internal = HashSet::new();
+    let mut originals = HashMap::default();
+    let mut internal = HashSet::default();
     for (owner, p) in polygons.iter().enumerate() {
         for edge in p.lines_iter().filter(|e| e.start != e.end) {
             let k = (key(edge.start), key(edge.end));
@@ -617,8 +734,8 @@ fn union_polygons(polygons: &[&geo::Polygon<f64>]) -> Result<geo::MultiPolygon<f
             });
         }
     }
-    let mut candidates: HashMap<_, (usize, geo::Coord<f64>, geo::Coord<f64>)> = HashMap::new();
-    let mut both = HashSet::new();
+    let mut candidates: HashMap<_, (usize, geo::Coord<f64>, geo::Coord<f64>)> = HashMap::default();
+    let mut both = HashSet::default();
     for ((owner, edge), mut points) in edges.into_iter().zip(splits) {
         let dx = edge.end.x - edge.start.x;
         let dy = edge.end.y - edge.start.y;
@@ -672,7 +789,7 @@ fn union_polygons(polygons: &[&geo::Polygon<f64>]) -> Result<geo::MultiPolygon<f
             .then(b.x.total_cmp(&d.x))
             .then(b.y.total_cmp(&d.y))
     });
-    let mut outgoing: HashMap<_, Vec<usize>> = HashMap::new();
+    let mut outgoing: HashMap<_, Vec<usize>> = HashMap::default();
     for (i, (a, _)) in boundary.iter().enumerate() {
         outgoing.entry(key(*a)).or_default().push(i);
     }
@@ -712,7 +829,7 @@ fn union_polygons(polygons: &[&geo::Polygon<f64>]) -> Result<geo::MultiPolygon<f
         // A boundary can revisit a point where a hole touches its shell.
         // Split the walk into simple rings instead of publishing a self-touch.
         let mut chain: Vec<geo::Coord<f64>> = Vec::new();
-        let mut positions = HashMap::new();
+        let mut positions = HashMap::default();
         for point in ring {
             if let Some(&position) = positions.get(&key(point)) {
                 let mut cycle = chain[position..].to_vec();
@@ -772,6 +889,16 @@ mod tests {
         let connected =
             Geometry::new_from_wkt("MULTILINESTRING ((0 0, 1 0), (1 0, 2 0))")?.unary_union()?;
         assert_eq!(connected.point_on_surface()?.get_x()?, 1.);
+        Ok(())
+    }
+    #[test]
+    fn polygon_interior_must_remain_connected() -> Result<()> {
+        let disconnected =
+            Geometry::new_from_wkt("POLYGON ((0 0,10 0,10 10,0 10,0 0),(5 0,10 5,5 8,2 5,5 0))")?;
+        assert!(!disconnected.is_valid()?);
+        let touching =
+            Geometry::new_from_wkt("POLYGON ((0 0,10 0,10 10,0 10,0 0),(5 0,8 5,5 8,2 5,5 0))")?;
+        assert!(touching.is_valid()?);
         Ok(())
     }
     #[test]

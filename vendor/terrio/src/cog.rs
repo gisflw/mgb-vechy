@@ -1088,7 +1088,7 @@ impl LazyRaster {
     }
 
     /// Exact integer nodata from native TIFF tags. PAM overrides remain f64 metadata.
-    pub(crate) fn band_integer_nodata(&self, band: usize, overview: Option<usize>) -> Option<i128> {
+    pub fn band_integer_nodata(&self, band: usize, overview: Option<usize>) -> Option<i128> {
         let Inner::Tiff(tiff) = &self.inner else { return None };
         let tags = tiff.tags_at_level(overview.map_or(0, |i| i + 1));
         if tags.band_nodata.iter().any(|(b, _)| *b == band) { None } else { tags.integer_nodata }
@@ -1728,6 +1728,18 @@ impl LazyRaster {
         match &mut self.inner {
             Inner::Tiff(t) => t.read(options.overview.map_or(0, |i| i + 1), window, &bands),
             Inner::Memory(_) | Inner::Source(..) => Err(Error::InvalidArgument("not a GeoTIFF".into())),
+        }
+    }
+
+    /// Read stored GeoTIFF samples directly as doubles, without an intermediate window buffer.
+    pub fn read_geotiff_samples_f64(&mut self, window: Window, options: &WindowOptions) -> Result<RasterData> {
+        let _scope = self.enter_asset_read()?;
+        let (width,height)=self.level_size(options.overview)?;
+        window.check(width,height)?;
+        let bands=read_bands(&options.bands,self.band_count())?;
+        match &mut self.inner {
+            Inner::Tiff(t)=>t.read_f64(options.overview.map_or(0,|i|i+1),window,&bands),
+            _=>Err(Error::InvalidArgument("not a GeoTIFF".into())),
         }
     }
 
@@ -3000,6 +3012,13 @@ impl TiffRaster {
         cmyk_to_rgba(&cmyk, w.width * w.height, bands)
     }
 
+    fn read_f64(&mut self, level:usize, window:Window, bands:&[usize])->Result<RasterData> {
+        if self.levels[level].external.is_some() || self.cmyk || self.complex {
+            return Ok(RasterData::F64(self.read(level,window,bands)?.to_f64_vec()));
+        }
+        self.read_samples_as(level,window,bands,DataType::F64)
+    }
+
     /// Fetches the byte ranges of the chunks a window of some bands (numbered from 1) needs at a
     /// level, before [`TiffRaster::read`] decodes them: one sparse fetch round for the whole
     /// window instead of one per chunk.
@@ -3118,6 +3137,9 @@ impl TiffRaster {
 
     /// Reads a window of some samples (numbered from 1) of a level, band-major, as stored.
     fn read_samples(&mut self, level: usize, w: Window, bands: &[usize]) -> Result<RasterData> {
+        self.read_samples_as(level,w,bands,self.data_type)
+    }
+    fn read_samples_as(&mut self, level: usize, w: Window, bands: &[usize], output_type:DataType) -> Result<RasterData> {
         // A window too large for any allocation is refused before its chunks are listed or fetched,
         // and so is one the process cannot hold: allocated beyond the usable memory, it would kill
         // the process as its pages are written.
@@ -3125,11 +3147,11 @@ impl TiffRaster {
             .len()
             .checked_mul(w.width)
             .and_then(|n| n.checked_mul(w.height))
-            .filter(|n| n.checked_mul(self.data_type.size_bytes()).is_some_and(|b| b <= isize::MAX as usize))
+            .filter(|n| n.checked_mul(output_type.size_bytes()).is_some_and(|b| b <= isize::MAX as usize))
             .ok_or_else(|| {
                 Error::InvalidArgument(format!("a window of {}x{} pixels in {} band(s) is too large", w.width, w.height, bands.len()))
             })?;
-        crate::dataset::fallible::check_raster_buffer("a window", w.width, w.height, bands.len(), self.data_type)?;
+        crate::dataset::fallible::check_raster_buffer("a window", w.width, w.height, bands.len(), output_type)?;
         let tiff_err = self.limits.error();
         let ifd = self.levels[level].ifd;
         let (Storage { planar, compression }, tables) = self.level_chunks(level)?;
@@ -3169,7 +3191,17 @@ impl TiffRaster {
         drop(ranges);
 
         // Missing (sparse) chunks read as nodata, or 0, as in GDAL.
-        let mut out = nodata_filled(&self.tags, self.data_type, bands, parts, w.width * w.height, len)?;
+        let mut out = if output_type == self.data_type {
+            nodata_filled(&self.tags,self.data_type,bands,parts,w.width*w.height,len)?
+        } else {
+            // Preserve the stored type's rounding and exact integer nodata before casting.
+            let nodata=nodata_filled(&self.tags,self.data_type,bands,parts,1,bands.len())?;
+            let mut out=try_new_filled(output_type,len,0.0)?;
+            if let RasterData::F64(values)=&mut out {
+                for (i,band) in values.chunks_mut(w.width*w.height).enumerate() {band.fill(nodata.get_f64(i));}
+            }
+            out
+        };
         let spp = if planar { parts } else { self.samples * parts };
         // Chunks with data, and where they go.
         let mut wanted: Vec<u32> = Vec::new();
@@ -3585,12 +3617,19 @@ fn place_decoded(
 ) -> Result<()> {
     macro_rules! place {
         ($($variant:ident <- $res:ident),*) => {
+            #[allow(unreachable_patterns, reason="Same-type double chunks use the direct row-copy arm")]
             match (out, chunk) {
                 $((RasterData::$variant(o), DecodingResult::$res(v)) => {
                     for &(x0, y0, map) in targets {
                         place(o, v, &ChunkGeom { x0, y0, dw, dh, spp }, w, map);
                     }
                 })*
+                $((RasterData::F64(o), DecodingResult::$res(v)) => {
+                    for &(x0,y0,map) in targets { place_f64(o,v,&ChunkGeom{x0,y0,dw,dh,spp},w,map,|value|value as f64); }
+                })*
+                (RasterData::F64(o), DecodingResult::F16(v)) => {
+                    for &(x0,y0,map) in targets { place_f64(o,v,&ChunkGeom{x0,y0,dw,dh,spp},w,map,|value|value.to_f64()); }
+                }
                 (RasterData::F32(o), DecodingResult::F16(v)) => {
                     let mut f = Vec::new();
                     crate::dataset::fallible::reserve(&mut f, v.len(), "a TIFF chunk")?;
@@ -3605,6 +3644,27 @@ fn place_decoded(
     }
     place!(U8 <- U8, I8 <- I8, U16 <- U16, I16 <- I16, U32 <- U32, I32 <- I32, U64 <- U64, I64 <- I64, F32 <- F32, F64 <- F64);
     Ok(())
+}
+
+fn place_f64<T:Copy>(out:&mut [f64],values:&[T],g:&ChunkGeom,window:Window,map:&[(usize,usize)],convert:impl Fn(T)->f64) {
+    if g.dh==0 {return;}
+    let stride=values.len()/(g.dh*g.spp);
+    let plane=window.width*window.height;
+    let (left,right)=(g.x0.max(window.x),(g.x0+g.dw).min(window.x+window.width));
+    for row in g.y0.max(window.y)..(g.y0+g.dh).min(window.y+window.height) {
+        let source=((row-g.y0)*stride+left-g.x0)*g.spp;
+        let target=(row-window.y)*window.width+left-window.x;
+        if let [(0,band)]=map && g.spp==1 {
+            let from=source.min(values.len());
+            let count=(right-left).min(values.len()-from);
+            for (output,&value) in out[band*plane+target..][..count].iter_mut().zip(&values[from..from+count]) {*output=convert(value);}
+            continue;
+        }
+        for &(sample,band) in map {
+            let input=values.get(source+sample..).unwrap_or_default().iter().step_by(g.spp);
+            for (output,&value) in out[band*plane+target..][..right-left].iter_mut().zip(input) {*output=convert(value);}
+        }
+    }
 }
 
 /// Where a chunk goes in a window: its first column and row, and the output band of each of its

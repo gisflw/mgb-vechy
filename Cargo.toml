@@ -15,6 +15,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 csv = "1"
 geo = "0.33.1"
 rstar = "0.14"
+rustc-hash = "2"
 rayon = "1.12"
 wbvector = { version = "0.1.6", default-features = false }
 wkt = "0.14"
@@ -31,7 +32,10 @@ sysinfo = "0.38"
 tempfile = "3"
 
 [dev-dependencies]
+tiff = { version = "0.11", default-features = false }
 libc = "0.2"
+zrip = { version = "0.8.29", default-features = false, features = ["std", "simd"] }
+zefiro = "=1.0.0"
 
 [[example]]
 name = "jacui"

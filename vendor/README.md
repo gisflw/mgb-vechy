@@ -22,8 +22,20 @@ Source: <https://crates.io/crates/terrio/0.10.0>.
 - `stream/gpkg_random.rs` adds page-backed GeoPackage row locators, schema
   inspection, and random reads. It retains signed physical rowids separately
   from scan ordinals, including tables without an INTEGER PRIMARY KEY alias.
-- `ops/rasterize.rs` replaces hash sets with a bounded bitmap for small raster
-  windows, retaining sparse sets for larger grids and the same burn rules.
+- `ops/rasterize.rs` adds typed borrowed-geometry burns, reuses bounded visited
+  bitmaps, and tracks active polygon edges per scanline. Intersection arithmetic,
+  clipping, and fill/tie rules are unchanged; sparse sets remain for large grids.
+- `tiff_mask.rs` caches expanded validity tiles within the existing process cache
+  and expands mask bytes through bounded lookup tables.
+  Large strips keep their bounded streaming path.
+- `zstandard.rs` uses the pure Rust Zefiro 1.0 decoder for bounded TIFF tiles,
+  retaining Zrip for encoding, streaming prefixes, oversized bounds, and fallback.
+  Both decoders are exercised by the framing/bounds and differential tests.
+- `cog.rs` and `geotiff.rs` expose direct double windows from typed chunk caches,
+  without intermediate whole-window copies. Decode threads inherit the caller's
+  execution context and keep nested codecs serial.
+- `float_read.rs` exposes stored-type nodata masks, including exact 64-bit
+  integer sentinels. `drivers/gtiff_write.rs` packs mask bytes in groups of eight.
 
 ## Terrio CRS 0.3.0
 
@@ -33,6 +45,9 @@ Source: <https://crates.io/crates/terrio-crs/0.3.0>.
 datum operation leaves longitude and latitude exactly unchanged. This matches
 PROJ's null operations and avoids adding radians-round-trip coordinate shifts.
 Actual datum shifts, coordinate units, axes, and prime meridians still apply.
+A two-dimensional identity query also avoids repeated coordinate visits when
+every candidate datum operation is null; three-dimensional operation reporting
+retains the original route.
 
 ## FlatGeobuf 6.0.1
 

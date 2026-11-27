@@ -42,7 +42,7 @@ impl GdalDataType {
     pub fn is_integer(self) -> bool {
         !matches!(self, Self::Float32 | Self::Float64)
     }
-    fn terrio(self) -> DataType {
+    pub(crate) fn terrio(self) -> DataType {
         match self {
             Self::UInt8 => DataType::U8,
             Self::Int8 => DataType::I8,
@@ -145,20 +145,136 @@ impl RasterCreationOptions {
             .map(|(_, v)| v.as_str())
     }
 }
+/// Temporary pixels use the same tile locality as the final raster. One reusable tile
+/// buffer bounds resident memory independently of the grid and avoids per-row file I/O.
+struct ScratchFile {
+    file: File,
+    tile: Option<(usize, usize)>,
+    buffer: Vec<u8>,
+}
+impl ScratchFile {
+    fn new(file: File, tile: Option<(usize, usize)>) -> Self {
+        Self {
+            file,
+            tile,
+            buffer: Vec::new(),
+        }
+    }
+    fn transfer(
+        &mut self,
+        grid: (usize, usize),
+        band: usize,
+        stride: usize,
+        window: (usize, usize, usize, usize),
+        bytes: &mut [u8],
+        write: bool,
+    ) -> Result<()> {
+        let (width, height) = grid;
+        let (x, y, w, h) = window;
+        if let Some((tw, th)) = self.tile {
+            let across = width.div_ceil(tw);
+            let tiles = across * height.div_ceil(th);
+            let tile_bytes = tw * th * stride;
+            self.buffer.resize(tile_bytes, 0);
+            for ty in y / th..(y + h).div_ceil(th) {
+                for tx in x / tw..(x + w).div_ceil(tw) {
+                    let (left, right) = (x.max(tx * tw), (x + w).min((tx + 1) * tw));
+                    let (top, bottom) = (y.max(ty * th), (y + h).min((ty + 1) * th));
+                    let offset = ((band * tiles + ty * across + tx) * tile_bytes) as u64;
+                    // Whole tiles can be overwritten without reading their previous contents.
+                    if !write
+                        || left != tx * tw
+                        || right != (tx + 1) * tw
+                        || top != ty * th
+                        || bottom != (ty + 1) * th
+                    {
+                        self.file.seek(SeekFrom::Start(offset))?;
+                        self.file.read_exact(&mut self.buffer)?;
+                    }
+                    for row in top..bottom {
+                        let a = ((row - ty * th) * tw + left - tx * tw) * stride;
+                        let b = ((row - y) * w + left - x) * stride;
+                        let n = (right - left) * stride;
+                        if write {
+                            self.buffer[a..a + n].copy_from_slice(&bytes[b..b + n]);
+                        } else {
+                            bytes[b..b + n].copy_from_slice(&self.buffer[a..a + n]);
+                        }
+                    }
+                    if write {
+                        self.file.seek(SeekFrom::Start(offset))?;
+                        self.file.write_all(&self.buffer)?;
+                    }
+                }
+            }
+        } else if x == 0 && w == width {
+            self.file.seek(SeekFrom::Start(
+                ((band * width * height + y * width) * stride) as u64,
+            ))?;
+            if write {
+                self.file.write_all(bytes)?;
+            } else {
+                self.file.read_exact(bytes)?;
+            }
+        } else {
+            for (row, bytes) in bytes.chunks_exact_mut(w * stride).enumerate() {
+                self.file.seek(SeekFrom::Start(
+                    ((band * width * height + (y + row) * width + x) * stride) as u64,
+                ))?;
+                if write {
+                    self.file.write_all(bytes)?;
+                } else {
+                    self.file.read_exact(bytes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+impl Backing {
+    fn transfer(
+        &mut self,
+        grid: (usize, usize),
+        band: usize,
+        stride: usize,
+        window: (usize, usize, usize, usize),
+        bytes: &mut [u8],
+        write: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Disk(file) => file.transfer(grid, band, stride, window, bytes, write),
+            Self::Memory(memory) => {
+                let (width, height) = grid;
+                let (x, y, w, _h) = window;
+                for (row, bytes) in bytes.chunks_exact_mut(w * stride).enumerate() {
+                    let start = (band * width * height + (y + row) * width + x) * stride;
+                    if write {
+                        memory[start..start + bytes.len()].copy_from_slice(bytes);
+                    } else {
+                        bytes.copy_from_slice(&memory[start..start + bytes.len()]);
+                    }
+                }
+                Ok(())
+            }
+            Self::Lazy(_) => unreachable!(),
+        }
+    }
+}
 enum Backing {
     Lazy(Box<terrio::LazyRaster>),
-    Disk(File),
+    Disk(ScratchFile),
     Memory(Vec<u8>),
 }
 struct State {
     header: RasterDataset,
     backing: Backing,
-    mask: Option<File>,
+    mask: Option<ScratchFile>,
     path: PathBuf,
     staging: bool,
     dirty: bool,
     cog: bool,
     block: (usize, usize),
+    decode: Option<terrio::ExecutionContext>,
 }
 #[derive(Clone)]
 pub struct Raster {
@@ -191,8 +307,21 @@ impl Raster {
                 dirty: false,
                 cog,
                 block,
+                decode: None,
             })),
         })
+    }
+    pub(super) fn set_decode_threads(&self, threads: usize) -> Result<()> {
+        ensure!(threads > 0, "Decode thread count must be positive");
+        self.state.lock().unwrap().decode = if threads == 1 {
+            None
+        } else {
+            Some(terrio::ExecutionContext::new(threads)?)
+        };
+        Ok(())
+    }
+    pub(super) fn set_decode_context(&self, context: Option<terrio::ExecutionContext>) {
+        self.state.lock().unwrap().decode = context;
     }
     pub fn create<T: GdalType>(
         path: &Path,
@@ -215,8 +344,30 @@ impl Raster {
             Backing::Memory(vec![0; bytes])
         } else {
             let file = tempfile::tempfile_in(path.parent().unwrap_or(Path::new(".")))?;
-            file.set_len(bytes as u64)?;
-            Backing::Disk(file)
+            let tile = (opts.value("TILED") == Some("YES")).then(|| {
+                (
+                    opts.value("BLOCKXSIZE").unwrap_or("512").parse::<usize>(),
+                    opts.value("BLOCKYSIZE").unwrap_or("512").parse::<usize>(),
+                )
+            });
+            let tile = tile
+                .map(|(x, y)| Ok::<_, anyhow::Error>((x?, y?)))
+                .transpose()?;
+            if let Some((tw, th)) = tile {
+                ensure!(tw > 0 && th > 0, "Tile dimensions must be positive");
+                let size = width
+                    .div_ceil(tw)
+                    .checked_mul(height.div_ceil(th))
+                    .and_then(|n| n.checked_mul(tw))
+                    .and_then(|n| n.checked_mul(th))
+                    .and_then(|n| n.checked_mul(bands))
+                    .and_then(|n| n.checked_mul(T::TYPE.terrio().size_bytes()))
+                    .context("Tiled staging size overflow")?;
+                file.set_len(size as u64)?;
+            } else {
+                file.set_len(bytes as u64)?;
+            }
+            Backing::Disk(ScratchFile::new(file, tile))
         };
         let raw = terrio::Raster {
             cols: width,
@@ -253,6 +404,7 @@ impl Raster {
                 } else {
                     (width, 1)
                 },
+                decode: None,
             })),
         })
     }
@@ -455,6 +607,13 @@ impl Raster {
         })
     }
 }
+fn decode<R>(context: &Option<terrio::ExecutionContext>, operation: impl FnOnce() -> R) -> R {
+    match context {
+        Some(context) => context.run(operation),
+        None => terrio::with_serial(operation),
+    }
+}
+
 #[derive(Clone)]
 pub struct RasterBand {
     raster: Raster,
@@ -558,8 +717,13 @@ impl RasterBand {
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
             let file = tempfile::tempfile_in(dir)?;
-            file.set_len((s.header.raster.cols * s.header.raster.rows) as u64)?;
-            s.mask = Some(file);
+            let tile =
+                matches!(&s.backing,Backing::Disk(file) if file.tile.is_some()).then_some(s.block);
+            let size = tile.map_or(s.header.raster.cols * s.header.raster.rows, |(w, h)| {
+                s.header.raster.cols.div_ceil(w) * s.header.raster.rows.div_ceil(h) * w * h
+            });
+            file.set_len(size as u64)?;
+            s.mask = Some(ScratchFile::new(file, tile));
         }
         s.dirty = true;
         Ok(())
@@ -607,6 +771,7 @@ impl RasterBand {
             "Raster window outside grid"
         );
         let mut s = self.raster.state.lock().unwrap();
+        let context = s.decode.clone();
         #[cfg(target_endian = "little")]
         if !self.mask
             && T::TYPE.terrio() == s.header.raster.data_type
@@ -615,46 +780,36 @@ impl RasterBand {
             let mut out = vec![T::default(); size.0 * size.1];
             let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut out);
             let stride = T::TYPE.terrio().size_bytes();
-            let start = ((self.index - 1) * width * height + y * width + x) * stride;
-            match &mut s.backing {
-                Backing::Disk(file) if x == 0 && size.0 == width => {
-                    file.seek(SeekFrom::Start(start as u64))?;
-                    file.read_exact(bytes)?;
-                }
-                backing => {
-                    for (r, row) in bytes.chunks_exact_mut(size.0 * stride).enumerate() {
-                        let pos = start + r * width * stride;
-                        match backing {
-                            Backing::Disk(file) => {
-                                file.seek(SeekFrom::Start(pos as u64))?;
-                                file.read_exact(row)?;
-                            }
-                            Backing::Memory(memory) => {
-                                row.copy_from_slice(&memory[pos..pos + row.len()])
-                            }
-                            _ => unreachable!(),
-                        }
-                    }
-                }
-            }
+            s.backing.transfer(
+                (width, height),
+                self.index - 1,
+                stride,
+                (x, y, size.0, size.1),
+                bytes,
+                false,
+            )?;
             return Ok(Buffer::new(output, out));
         }
         let mut out = Vec::new();
         if self.mask {
             if let Some(mask) = &mut s.mask {
-                let mut bytes = vec![0; size.0];
-                for row in y..y + size.1 {
-                    mask.seek(SeekFrom::Start((row * width + x) as u64))?;
-                    mask.read_exact(&mut bytes)?;
-                    out.extend(bytes.iter().map(|&v| T::from_f64(v as f64)));
-                }
+                let mut bytes = vec![0; size.0 * size.1];
+                mask.transfer(
+                    (width, height),
+                    0,
+                    1,
+                    (x, y, size.0, size.1),
+                    &mut bytes,
+                    false,
+                )?;
+                out.extend(bytes.into_iter().map(|v| T::from_f64(v as f64)));
             } else if let Backing::Lazy(l) = &mut s.backing {
                 let w = terrio::Window::new(x, y, size.0, size.1);
-                let mask = terrio::with_serial(|| l.read_mask(w, self.overview))?;
+                let mask = decode(&context, || l.read_mask(w, self.overview))?;
                 if let Some(mask) = mask {
                     out.extend(mask.into_iter().map(|v| T::from_f64(v as f64)));
                 } else if let Some(nodata) = l.band_nodata(self.index) {
-                    let values = terrio::with_serial(|| {
+                    let values = decode(&context, || {
                         l.read_geotiff_samples(
                             w,
                             &terrio::WindowOptions {
@@ -663,18 +818,12 @@ impl RasterBand {
                             },
                         )
                     })?;
-                    for i in 0..values.len() {
-                        let v = values.get_f64(i);
-                        out.push(T::from_f64(
-                            if v == nodata || (nodata.is_nan() && v.is_nan()) {
-                                0.
-                            } else {
-                                255.
-                            },
-                        ));
-                    }
+                    let integer = l.band_integer_nodata(self.index, self.overview);
+                    let mask = terrio::stored_nodata_mask(&values, nodata, integer)
+                        .unwrap_or_else(|| vec![255; values.len()]);
+                    out.extend(mask.into_iter().map(|value| T::from_f64(value as f64)));
                 } else if let Some(alpha) = l.alpha_band().filter(|&band| band != self.index) {
-                    let values = terrio::with_serial(|| {
+                    let values = decode(&context, || {
                         l.read_geotiff_samples(
                             w,
                             &terrio::WindowOptions {
@@ -692,39 +841,37 @@ impl RasterBand {
             }
         } else {
             let dtype = s.header.raster.data_type;
-            let bandsize = width * height;
             match &mut s.backing {
                 Backing::Lazy(l) => {
-                    let values = terrio::with_serial(|| {
-                        l.read_geotiff_samples(
-                            terrio::Window::new(x, y, size.0, size.1),
-                            &terrio::WindowOptions {
-                                bands: vec![self.index],
-                                overview: self.overview,
-                            },
-                        )
+                    let values = decode(&context, || {
+                        let window = terrio::Window::new(x, y, size.0, size.1);
+                        let options = terrio::WindowOptions {
+                            bands: vec![self.index],
+                            overview: self.overview,
+                        };
+                        if T::TYPE == GdalDataType::Float64 {
+                            l.read_geotiff_samples_f64(window, &options)
+                        } else {
+                            l.read_geotiff_samples(window, &options)
+                        }
                     })?;
                     return Ok(Buffer::new(output, T::from_data(values)));
                 }
                 backing => {
                     let bytes = dtype.size_bytes();
-                    let mut rowbytes = vec![0; size.0 * bytes];
-                    for row in y..y + size.1 {
-                        let pos = ((self.index - 1) * bandsize + row * width + x) * bytes;
-                        match backing {
-                            Backing::Disk(file) => {
-                                file.seek(SeekFrom::Start(pos as u64))?;
-                                file.read_exact(&mut rowbytes)?;
-                            }
-                            Backing::Memory(memory) => {
-                                rowbytes.copy_from_slice(&memory[pos..pos + size.0 * bytes])
-                            }
-                            _ => unreachable!(),
-                        };
-                        for v in rowbytes.chunks_exact(bytes) {
-                            out.push(T::from_f64(decode_value(v, dtype)));
-                        }
-                    }
+                    let mut raw = vec![0; size.0 * size.1 * bytes];
+                    backing.transfer(
+                        (width, height),
+                        self.index - 1,
+                        bytes,
+                        (x, y, size.0, size.1),
+                        &mut raw,
+                        false,
+                    )?;
+                    out.extend(
+                        raw.chunks_exact(bytes)
+                            .map(|v| T::from_f64(decode_value(v, dtype))),
+                    );
                 }
             }
         }
@@ -758,81 +905,38 @@ impl RasterBand {
             s.header.raster.data_type
         };
         let bytes = dtype.size_bytes();
-        let mut row = Vec::with_capacity(size.0 * bytes);
         ensure!(
             !matches!(s.backing, Backing::Lazy(_)),
             "Pixel updates require writable staging raster"
         );
+        let mut raw = Vec::new();
         #[cfg(target_endian = "little")]
-        if dtype == T::TYPE.terrio() {
-            let bytes: &[u8] = bytemuck::cast_slice(values.data());
-            let start = if self.mask {
-                y * width + x
-            } else {
-                ((self.index - 1) * width * height + y * width + x) * dtype.size_bytes()
-            };
-            if self.mask {
-                let file = s.mask.as_mut().context("Raster has no writable mask")?;
-                if x == 0 && size.0 == width {
-                    file.seek(SeekFrom::Start(start as u64))?;
-                    file.write_all(bytes)?;
-                } else {
-                    for (r, row) in bytes.chunks_exact(size.0).enumerate() {
-                        file.seek(SeekFrom::Start((start + r * width) as u64))?;
-                        file.write_all(row)?;
-                    }
-                }
-            } else {
-                match &mut s.backing {
-                    Backing::Disk(file) if x == 0 && size.0 == width => {
-                        file.seek(SeekFrom::Start(start as u64))?;
-                        file.write_all(bytes)?;
-                    }
-                    backing => {
-                        for (r, row) in bytes.chunks_exact(size.0 * dtype.size_bytes()).enumerate()
-                        {
-                            let pos = start + r * width * dtype.size_bytes();
-                            match backing {
-                                Backing::Disk(file) => {
-                                    file.seek(SeekFrom::Start(pos as u64))?;
-                                    file.write_all(row)?;
-                                }
-                                Backing::Memory(memory) => {
-                                    memory[pos..pos + row.len()].copy_from_slice(row)
-                                }
-                                _ => unreachable!(),
-                            }
-                        }
-                    }
-                }
+        let direct = dtype == T::TYPE.terrio();
+        #[cfg(not(target_endian = "little"))]
+        let direct = false;
+        let raw: &mut [u8] = if direct {
+            bytemuck::cast_slice_mut(values.data_mut())
+        } else {
+            raw.reserve(values.data().len() * bytes);
+            for value in values.data() {
+                encode_value(value.to_f64(), dtype, &mut raw);
             }
-            s.dirty = true;
-            return Ok(());
-        }
-        for r in 0..size.1 {
-            row.clear();
-            for v in &values.values[r * size.0..(r + 1) * size.0] {
-                encode_value(v.to_f64(), dtype, &mut row);
-            }
-            let pos = if self.mask {
-                (y + r) * width + x
-            } else {
-                ((self.index - 1) * width * height + (y + r) * width + x) * bytes
-            };
-            if self.mask {
-                let f = s.mask.as_mut().context("Raster has no writable mask")?;
-                f.seek(SeekFrom::Start(pos as u64))?;
-                f.write_all(&row)?;
-            } else {
-                match &mut s.backing {
-                    Backing::Disk(f) => {
-                        f.seek(SeekFrom::Start(pos as u64))?;
-                        f.write_all(&row)?;
-                    }
-                    Backing::Memory(memory) => memory[pos..pos + row.len()].copy_from_slice(&row),
-                    _ => unreachable!(),
-                }
-            }
+            &mut raw
+        };
+        if self.mask {
+            s.mask
+                .as_mut()
+                .context("Raster has no writable mask")?
+                .transfer((width, height), 0, 1, (x, y, size.0, size.1), raw, true)?;
+        } else {
+            s.backing.transfer(
+                (width, height),
+                self.index - 1,
+                bytes,
+                (x, y, size.0, size.1),
+                raw,
+                true,
+            )?;
         }
         s.dirty = true;
         Ok(())
@@ -1088,19 +1192,19 @@ impl Raster {
                 )?;
                 f.write_all(data.data())?;
             }
-            Some(f)
+            Some(ScratchFile::new(f, None))
         } else {
             None
         };
         let mut s = self.state.lock().unwrap();
-        s.backing = Backing::Disk(file);
+        s.backing = Backing::Disk(ScratchFile::new(file, None));
         s.mask = mask;
         Ok(())
     }
 }
 
 pub fn burn_geometries<T: GdalType>(
-    geometries: &[Geometry],
+    geometries: &[&Geometry],
     labels: &[f64],
     transform: [f64; 6],
     width: usize,
@@ -1108,36 +1212,26 @@ pub fn burn_geometries<T: GdalType>(
     touched: bool,
     add: bool,
 ) -> Result<Vec<T>> {
-    let mut layer = wbvector::Layer::new("burn");
-    layer
-        .schema
-        .add_field(wbvector::FieldDef::new("burn", wbvector::FieldType::Float));
-    for (i, (g, &v)) in geometries.iter().zip(labels).enumerate() {
-        layer.features.push(wbvector::Feature {
-            fid: i as u64,
-            geometry: Some(g.0.clone()),
-            attributes: vec![wbvector::FieldValue::Float(v)],
-        });
-    }
-    let opts = terrio::ops::rasterize::RasterizeOptions {
-        attribute: Some("burn".into()),
-        grid: Some(terrio::ops::rasterize::Grid {
-            geo_transform: transform,
-            cols: width,
-            rows: height,
-            crs: Default::default(),
-        }),
-        assign_srs: Some(Default::default()),
-        data_type: Some(T::TYPE.terrio()),
-        init: vec![0.],
-        all_touched: touched,
-        merge: if add {
-            terrio::ops::rasterize::MergeAlg::Add
-        } else {
-            terrio::ops::rasterize::MergeAlg::Replace
-        },
-        ..Default::default()
-    };
-    let output = terrio::with_serial(|| terrio::ops::rasterize::rasterize(&[layer], &opts))?;
-    Ok(T::from_data(output.raster.data))
+    ensure!(
+        geometries.len() == labels.len(),
+        "Burn geometry/value count differs"
+    );
+    let data = terrio::with_serial(|| {
+        terrio::ops::rasterize::burn_borrowed(
+            geometries
+                .iter()
+                .zip(labels)
+                .map(|(g, &value)| (&g.0, value)),
+            transform,
+            (width, height),
+            T::TYPE.terrio(),
+            touched,
+            if add {
+                terrio::ops::rasterize::MergeAlg::Add
+            } else {
+                terrio::ops::rasterize::MergeAlg::Replace
+            },
+        )
+    })?;
+    Ok(T::from_data(data))
 }

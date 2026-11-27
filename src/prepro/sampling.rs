@@ -164,7 +164,7 @@ pub fn sample_minibasins_with_progress(
         ("hru", &spec.hru),
     ])?;
     let staging = tempfile::tempdir_in(&spec.output_dir)?;
-    let cache_bytes = (budget / 4).clamp(CACHE_BYTES, 8 * 1024 * MIB);
+    let cache_bytes = (budget / 16 * 3).clamp(CACHE_BYTES, 8 * 1024 * MIB);
     let _cache = CacheBudget::with_limit(cache_bytes)?;
     let (grid, minis) = inspect(&spec)?;
     let coordinator = minis
@@ -923,17 +923,15 @@ fn open_rasters(spec: &SamplingSpec) -> Result<Vec<Dataset>> {
     open_rasters_threaded(spec, 1)
 }
 fn open_rasters_threaded(spec: &SamplingSpec, threads: usize) -> Result<Vec<Dataset>> {
-    let option = format!("NUM_THREADS={threads}");
+    let context = (threads > 1)
+        .then(|| terrio::ExecutionContext::new(threads))
+        .transpose()?;
     spec.rasters()
         .into_iter()
         .map(|path| {
-            Dataset::open_ex(
-                path,
-                crate::spatial::DatasetOptions {
-                    open_options: Some(&[option.as_str()]),
-                    ..Default::default()
-                },
-            )
+            let dataset = Dataset::open(path)?;
+            dataset.set_decode_context(context.clone())?;
+            Ok(dataset)
         })
         .collect()
 }
@@ -1002,7 +1000,7 @@ fn read_vectors(
             "Mini {id} has invalid attributes"
         );
         let ogr = feature.geometry().context("Mini has no geometry")?;
-        let geometry = Geometry::new_from_wkb(&ogr.wkb()?)?;
+        let geometry = Geometry(crate::spatial::geometry::to_geo(&ogr.0));
         let allowed = if segments {
             [GeometryTypes::LineString, GeometryTypes::MultiLineString]
         } else {
