@@ -7,12 +7,12 @@ use super::{
     },
     model::{ATTRIBUTES, Attributes, RoiAttributes, topological_order},
 };
+use crate::spatial::geometry::Geometry;
 use anyhow::{Context, Result, bail, ensure};
 use gdal::{
     spatial_ref::CoordTransform,
     vector::{FieldValue, LayerAccess, OGRFieldType},
 };
-use geos::{Geom, Geometry};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -791,13 +791,16 @@ fn bounded_union(
             .geometry()
             .context("ROI source has no geometry")?
             .wkb()?;
-        geometries.push(vector::validate_geometry(&raw, polygon)?);
+        geometries.push(
+            vector::validate_geometry(&raw, polygon)
+                .with_context(|| format!("Source geometry {}", sources.rows[i].id.key()))?,
+        );
     }
     let result = Geometry::create_geometry_collection(geometries)?
         .unary_union()?
         .to_wkb()?
         .to_vec();
-    vector::validate_geometry(&result, polygon)?;
+    vector::validate_geometry(&result, polygon).context("Union output geometry")?;
     Ok(result)
 }
 

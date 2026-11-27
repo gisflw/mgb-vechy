@@ -5,6 +5,7 @@ use crate::prepro::{
     },
     model::{RoiAttributes, SourceId},
 };
+use crate::spatial::geometry::{Geometry as GeosGeometry, GeometryTypes};
 use anyhow::{Context, Result, bail, ensure};
 use gdal::{
     Dataset, DriverManager,
@@ -15,7 +16,6 @@ use gdal::{
     },
 };
 use geographiclib_rs::{Geodesic, InverseGeodesic, PolygonArea, Winding};
-use geos::{Geom, Geometry as GeosGeometry, GeometryTypes};
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},

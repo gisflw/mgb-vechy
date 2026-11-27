@@ -20,3 +20,7 @@ Complete the migration only after full scientific comparisons, paired release
 benchmarks, and an audit of all-target dependencies and linked artifacts.
 Record validation evidence here while work is active; remove this document
 once implementation and validation are complete.
+
+Geometry checkpoint: GEOS was replaced with geo/rstar and floating-coordinate
+union kernels. All three captured aggregation outputs pass the original native
+comparator. Final timing and RSS qualification remains outstanding.

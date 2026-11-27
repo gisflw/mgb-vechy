@@ -14,7 +14,11 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 csv = "1"
 gdal = "0.19"
 gdal-sys = "0.12"
-geos = { version = "11", features = ["v3_11_0"] }
+geo = "0.33.1"
+rstar = "0.14"
+rayon = "1.12"
+wbvector = { version = "0.1.6", default-features = false }
+wkt = "0.14"
 geographiclib-rs = "0.2.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

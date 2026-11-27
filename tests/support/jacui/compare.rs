@@ -4,7 +4,10 @@ use gdal::{
     Dataset, Metadata,
     vector::{FieldValue, LayerAccess},
 };
-use geos::{Geom, Geometry};
+#[path = "../../../src/spatial/geometry.rs"]
+#[allow(dead_code)]
+mod rust_geometry;
+use rust_geometry::Geometry;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -382,7 +385,7 @@ fn field_equal(a: &Option<FieldValue>, b: &Option<FieldValue>) -> bool {
 }
 
 pub fn geometry_equal(a: &[u8], b: &[u8]) -> Result<bool> {
-    Ok(Geometry::new_from_wkb(a)?.equals(&Geometry::new_from_wkb(b)?)?)
+    Geometry::new_from_wkb(a)?.equals(&Geometry::new_from_wkb(b)?)
 }
 
 pub fn compare_vector(actual: &Path, reference: &Path) -> Result<()> {

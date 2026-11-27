@@ -4,13 +4,13 @@ use super::{
     io::{self, read, spatial_ref, windows},
     model::{ATTRIBUTES, Attributes, Grid, Window},
 };
+use crate::spatial::geometry::{Geometry, GeometryTypes};
 use anyhow::{Context, Result, bail, ensure};
 use gdal::{
     Dataset, Metadata,
     spatial_ref::{AxisMappingStrategy, CoordTransform, SpatialRef},
     vector::{LayerAccess, OGRFieldType},
 };
-use geos::{Geom, Geometry, GeometryTypes};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, VecDeque},

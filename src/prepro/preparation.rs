@@ -4,13 +4,13 @@ use super::{
     io::{self, BLOCK, vector},
     model::{Grid, SourceId, Window, topological_order},
 };
+use crate::spatial::geometry::{Geometry as GeosGeometry, STRtree};
 use anyhow::{Context, Result, bail, ensure};
 use gdal::{
     Dataset, DriverManager, Metadata,
     raster::{Buffer, GdalDataType, GdalType, MergeAlgorithm, RasterizeOptions, rasterize},
     vector::{FieldValue, Geometry, LayerAccess, OGRFieldType},
 };
-use geos::{Geom, Geometry as GeosGeometry, STRtree, SpatialIndex};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
