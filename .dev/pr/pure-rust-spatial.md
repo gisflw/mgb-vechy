@@ -50,3 +50,11 @@ A three-pair exploratory terrain/sample run passes, but external build activity
 caused timing spikes and sampling needs a better quiet-machine margin. The
 sampling cache is now three sixteenths of its memory budget. Full five-pair,
 three-network qualification and serial pipeline comparison remain outstanding.
+
+Sampling correction: controlled BHAE measurements exposed a real >10% runtime
+and RSS regression in 1024-pixel windows. Sampling now uses 512-pixel windows
+and serial decodes inside admitted readers, reserving one CPU token per read so
+cached reads overlap other workers' statistics. Mask buffers avoid redundant
+copies. Three clean paired runs pass the native comparator, with elapsed ratio
+1.064 and RSS ratio 0.980. Formatting, Clippy, and all-target tests pass. The
+independent full serial BHAE pipeline and final five-pair matrix are next.

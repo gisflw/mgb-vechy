@@ -35,7 +35,9 @@ def processes():
 
 
 def external_ticks(previous, current, child):
-    own = {os.getpid(), child}
+    own = {os.getpid()}
+    if child is not None:
+        own.add(child)
     for _ in range(len(current)):
         descendants = {pid for pid, (parent, _, _) in current.items() if parent in own}
         if descendants.issubset(own):
@@ -52,7 +54,17 @@ def external_ticks(previous, current, child):
 
 def measure():
     destination, executable, *arguments = sys.argv[2:]
+    # Wait outside the measured interval; apply the same idle rule to either binary.
+    threshold = float(os.environ.get("MGB_BENCH_MAX_EXTERNAL_CPU", "0.5"))
+    quiet = 0
     previous = processes()
+    while quiet < 2:
+        tick = time.perf_counter()
+        time.sleep(0.25)
+        current = processes()
+        busy = external_ticks(previous, current, None) / os.sysconf("SC_CLK_TCK") / (time.perf_counter() - tick)
+        quiet = quiet + 1 if busy <= threshold else 0
+        previous = current
     external = [0]
     done = threading.Event()
     stage = arguments[1]
@@ -148,7 +160,8 @@ def main():
                             "--command-arg", str(binaries[name]),
                         ]
                         with (run / "run.log").open("w") as log:
-                            subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+                            subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True,
+                                           env={**os.environ, "MGB_BENCH_MAX_EXTERNAL_CPU": str(args.max_external_cpu)})
                         signature = []
                         for file in sorted(products.iterdir()):
                             if file.suffix in {".tif", ".fgb", ".csv"}:

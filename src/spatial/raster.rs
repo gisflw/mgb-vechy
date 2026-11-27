@@ -320,9 +320,6 @@ impl Raster {
         };
         Ok(())
     }
-    pub(super) fn set_decode_context(&self, context: Option<terrio::ExecutionContext>) {
-        self.state.lock().unwrap().decode = context;
-    }
     pub fn create<T: GdalType>(
         path: &Path,
         width: usize,
@@ -802,12 +799,12 @@ impl RasterBand {
                     &mut bytes,
                     false,
                 )?;
-                out.extend(bytes.into_iter().map(|v| T::from_f64(v as f64)));
+                return Ok(Buffer::new(output, T::from_data(RasterData::U8(bytes))));
             } else if let Backing::Lazy(l) = &mut s.backing {
                 let w = terrio::Window::new(x, y, size.0, size.1);
                 let mask = decode(&context, || l.read_mask(w, self.overview))?;
                 if let Some(mask) = mask {
-                    out.extend(mask.into_iter().map(|v| T::from_f64(v as f64)));
+                    return Ok(Buffer::new(output, T::from_data(RasterData::U8(mask))));
                 } else if let Some(nodata) = l.band_nodata(self.index) {
                     let values = decode(&context, || {
                         l.read_geotiff_samples(
@@ -821,7 +818,7 @@ impl RasterBand {
                     let integer = l.band_integer_nodata(self.index, self.overview);
                     let mask = terrio::stored_nodata_mask(&values, nodata, integer)
                         .unwrap_or_else(|| vec![255; values.len()]);
-                    out.extend(mask.into_iter().map(|value| T::from_f64(value as f64)));
+                    return Ok(Buffer::new(output, T::from_data(RasterData::U8(mask))));
                 } else if let Some(alpha) = l.alpha_band().filter(|&band| band != self.index) {
                     let values = decode(&context, || {
                         l.read_geotiff_samples(

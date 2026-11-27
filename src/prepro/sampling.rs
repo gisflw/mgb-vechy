@@ -179,29 +179,20 @@ pub fn sample_minibasins_with_progress(
         available >= WORKER_BYTES + 128 * 1024,
         "Memory budget cannot hold sampling windows"
     );
-    let block_size = if available >= 256 * MIB {
-        1024
-    } else {
-        io::BLOCK
-    };
-    let worker_bytes = if block_size == 1024 {
-        80 * MIB
-    } else {
-        WORKER_BYTES
-    };
+    let block_size = io::BLOCK;
+    let worker_bytes = WORKER_BYTES;
     ensure!(
         available >= worker_bytes,
         "Memory budget cannot hold one sampling worker"
     );
     let workers = spec.workers.min(minis.len()).min(available / worker_bytes);
     let rasters = SamplingRasters {
-        datasets: open_rasters_threaded(&spec, (workers / spec.io_slots).clamp(1, 4))?
+        datasets: open_rasters(&spec)?
             .into_iter()
             .map(std::sync::Mutex::new)
             .collect(),
         slots: &io_slots,
         cpus: super::execution::IoSlots::new(workers)?,
-        decode_threads: (workers / spec.io_slots).clamp(1, 4),
         block_size,
     };
     reporter.enter("processing", "Sampling mini basins");
@@ -550,7 +541,6 @@ struct SamplingRasters<'a> {
     datasets: Vec<std::sync::Mutex<Dataset>>,
     slots: &'a super::execution::IoSlots,
     cpus: super::execution::IoSlots,
-    decode_threads: usize,
     block_size: usize,
 }
 impl SamplingRasters<'_> {
@@ -559,7 +549,7 @@ impl SamplingRasters<'_> {
             .lock()
             .map_err(|_| anyhow::anyhow!("Raster read lock poisoned"))?;
         let _io = self.slots.acquire()?;
-        let _cpu = self.cpus.acquire_many(self.decode_threads)?;
+        let _cpu = self.cpus.acquire()?;
         read(&dataset, window)
     }
     fn read(&self, window: Window, id: i64) -> Result<Option<Vec<io::RasterBlock>>> {
@@ -920,20 +910,7 @@ fn inspect(spec: &SamplingSpec) -> Result<(Grid, Vec<Mini>)> {
 }
 
 fn open_rasters(spec: &SamplingSpec) -> Result<Vec<Dataset>> {
-    open_rasters_threaded(spec, 1)
-}
-fn open_rasters_threaded(spec: &SamplingSpec, threads: usize) -> Result<Vec<Dataset>> {
-    let context = (threads > 1)
-        .then(|| terrio::ExecutionContext::new(threads))
-        .transpose()?;
-    spec.rasters()
-        .into_iter()
-        .map(|path| {
-            let dataset = Dataset::open(path)?;
-            dataset.set_decode_context(context.clone())?;
-            Ok(dataset)
-        })
-        .collect()
+    spec.rasters().into_iter().map(Dataset::open).collect()
 }
 
 fn read_vectors(

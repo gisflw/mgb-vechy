@@ -49,13 +49,6 @@ impl Dataset {
             bail!("Expected a raster dataset")
         }
     }
-    pub(crate) fn set_decode_context(
-        &self,
-        context: Option<terrio::ExecutionContext>,
-    ) -> Result<()> {
-        self.raster()?.set_decode_context(context);
-        Ok(())
-    }
     fn vector(&self) -> Result<&VectorDataset> {
         if let Self::Vector(v) = self {
             Ok(v)
