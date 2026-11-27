@@ -18,20 +18,21 @@ do not collect stages in a shared `science` module.
 
 - `src/`: root library/CLI and preprocessing modules under `src/prepro/`.
 - `examples/jacui.rs`: developer entry point for fixture verification,
-  candidate runs, and comparisons.
+candidate runs, and comparisons.
 - `tests/`: automated checks and scientific regression references.
-  `tests/regression/jacui/` holds the BHAE, TDXHydro, and HydroSHEDS dataset
-  references.
+`tests/regression/jacui/` holds the BHAE, TDXHydro, and HydroSHEDS dataset
+references.
 - `docs/`: stable descriptions of frozen scientific behavior and data-file
-  contracts.
+contracts.
 - `.dev/`: development documents for work being applied. Every document here
-  is intended to be removed once its implementation is complete.
+is intended to be removed once its implementation is complete.
   - `plan` is for future plans.
   - `pr` is for current implementation planning.
 - `README.md`: project overview and entry point to the tool documentation.
-- `../scratch/`: workspace datasets, scripts, experiments, and outputs used to
-  manually test this project's implementations. `scratch/analysis` is reserved
-  for broader manual testing when the tool is more mature.
+- `scratch/`: workspace datasets, scripts, experiments, and outputs used to  
+manually test this project's implementations. `scratch/analysis` is reserved
+for broader manual testing when the tool is more mature.
+- `runs/`: disposable validation outputs.
 
 ## Working on the project
 
@@ -53,3 +54,18 @@ missing local fixtures must fail explicit runs. Never write candidate outputs to
 scratch, captured inputs, or expected products during candidate runs. Refresh
 expected products only for explicit corrections; stage manifests record their
 input/output checksums and runtime.
+
+## Delegation conventions
+
+Proactively delegate read-only investigations of unfamiliar subjects to sub-agents  
+when summarized findings are sufficient. Parallelize independent investigations  
+where practical.
+
+Typical use cases include:
+
+- Exploring unfamiliar areas of the codebase.
+- Researching external libraries, technologies and documentation.
+- Gathering context before planning or making architectural decisions.
+- Building a conceptual understanding of the system before writing architectural documentation.
+
+Sub-agents reasoning set: {6.1 Terra high}

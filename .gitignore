@@ -11,7 +11,7 @@ tests/regression/jacui/runs/
 # scratch files
 /scratch/
 /target/
-/output/
+/runs/
 /tmp/
 
 # Whole-source regression products and local benchmark runs.
