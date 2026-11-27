@@ -46,3 +46,7 @@ elapsed time and exact child peak RSS, and validates products before admitting
 measurements. This first migration allows at most a 10% increase in median
 elapsed time and peak RSS for each stage on each captured network. Historical
 manifest timings are not a substitute for measurements on the same machine.
+The Linux harness samples other processes' CPU use and repeats a measurement
+when they consume more than half a core on average. This rule applies equally
+to both executables and is independent of their measured speed; rejected runs
+retain their measurements and comparison logs.
