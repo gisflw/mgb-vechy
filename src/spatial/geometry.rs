@@ -487,8 +487,7 @@ fn valid_ring(ring: &geo::LineString<f64>) -> bool {
             let (a, b) = (edges[i], edges[j]);
             let adjacent = i.abs_diff(j) == 1 || i.min(j) == 0 && i.max(j) + 1 == edges.len();
             if adjacent {
-                if matches!(geo::line_intersection::line_intersection(a,b),Some(geo::line_intersection::LineIntersection::Collinear{intersection}) if intersection.start!=intersection.end)
-                {
+                if adjacent_overlap(a, b) {
                     return false;
                 }
             } else if a.intersects(&b) {
@@ -497,6 +496,27 @@ fn valid_ring(ring: &geo::LineString<f64>) -> bool {
         }
     }
     true
+}
+// Consecutive nonzero edges already share an endpoint. Match the two nontrivial
+// orientation tests of line_intersection before accepting a collinear overlap.
+fn adjacent_overlap(a: geo::Line<f64>, b: geo::Line<f64>) -> bool {
+    use geo::{Kernel, Orientation, kernels::RobustKernel};
+    let positive = a.start.x.min(a.end.x).max(b.start.x.min(b.end.x))
+        < a.start.x.max(a.end.x).min(b.start.x.max(b.end.x))
+        || a.start.y.min(a.end.y).max(b.start.y.min(b.end.y))
+            < a.start.y.max(a.end.y).min(b.start.y.max(b.end.y));
+    if !positive {
+        return false;
+    }
+    let shared = if a.start == b.start || a.start == b.end {
+        a.start
+    } else {
+        a.end
+    };
+    let other_a = if a.start == shared { a.end } else { a.start };
+    let other_b = if b.start == shared { b.end } else { b.start };
+    RobustKernel::orient2d(a.start, a.end, other_b) == Orientation::Collinear
+        && RobustKernel::orient2d(b.start, b.end, other_a) == Orientation::Collinear
 }
 fn valid_ring_indexed(edges: &[geo::Line<f64>]) -> bool {
     let index = RTree::bulk_load(
@@ -517,8 +537,7 @@ fn valid_ring_indexed(edges: &[geo::Line<f64>]) -> bool {
             }
             let b = edges[j];
             if j == i + 1 || (i == 0 && j + 1 == edges.len()) {
-                if matches!(geo::line_intersection::line_intersection(*a,b),Some(geo::line_intersection::LineIntersection::Collinear{intersection}) if intersection.start!=intersection.end)
-                {
+                if adjacent_overlap(*a, b) {
                     return false;
                 }
             } else if a.intersects(&b) {
@@ -541,10 +560,15 @@ fn valid_polygon(p: &geo::Polygon<f64>) -> bool {
     }
     let outer = geo::Polygon::new(p.exterior().clone(), vec![]);
     let outer = PreparedGeometry::from(&outer);
+    let holes: Vec<_> = p
+        .interiors()
+        .iter()
+        .map(|ring| geo::Polygon::new(ring.clone(), vec![]))
+        .collect();
+    let index = polygon_index(&holes);
     let mut contacts = HashMap::default();
-    for (i, hole) in p.interiors().iter().enumerate() {
-        let hole = geo::Polygon::new(hole.clone(), vec![]);
-        let relation = outer.relate(&hole);
+    for (i, hole) in holes.iter().enumerate() {
+        let relation = outer.relate(hole);
         if !relation.is_contains()
             || relation.get(CoordPos::OnBoundary, CoordPos::OnBoundary)
                 == Dimensions::OneDimensional
@@ -554,9 +578,13 @@ fn valid_polygon(p: &geo::Polygon<f64>) -> bool {
         if relation.get(CoordPos::OnBoundary, CoordPos::OnBoundary) == Dimensions::ZeroDimensional {
             ring_contacts(p.exterior(), hole.exterior(), 0, i + 1, &mut contacts);
         }
-        for (j, other) in p.interiors().iter().enumerate().skip(i + 1) {
-            let other = geo::Polygon::new(other.clone(), vec![]);
-            let relation = hole.relate(&other);
+        for hit in index.locate_in_envelope_intersecting(polygon_bounds(hole)) {
+            let j = hit.value;
+            if j <= i {
+                continue;
+            }
+            let other = &holes[j];
+            let relation = hole.relate(other);
             if relation.get(CoordPos::Inside, CoordPos::Inside) == Dimensions::TwoDimensional
                 || relation.get(CoordPos::OnBoundary, CoordPos::OnBoundary)
                     == Dimensions::OneDimensional
@@ -627,6 +655,25 @@ fn ring_contacts(
         }
     }
 }
+fn polygon_bounds(p: &geo::Polygon<f64>) -> AABB<[f64; 2]> {
+    let bounds = p.bounding_rect().expect("validated nonempty polygon");
+    AABB::from_corners(
+        [bounds.min().x, bounds.min().y],
+        [bounds.max().x, bounds.max().y],
+    )
+}
+fn polygon_index(polygons: &[geo::Polygon<f64>]) -> RTree<Entry<usize>> {
+    RTree::bulk_load(
+        polygons
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Entry {
+                bounds: polygon_bounds(p),
+                value: i,
+            })
+            .collect(),
+    )
+}
 fn valid_geometry(g: &geo::Geometry<f64>) -> bool {
     match g {
         geo::Geometry::Polygon(p) => valid_polygon(p),
@@ -635,16 +682,13 @@ fn valid_geometry(g: &geo::Geometry<f64>) -> bool {
                 return false;
             }
             use geo::{coordinate_position::CoordPos, dimensions::Dimensions};
+            let index = polygon_index(&ps.0);
             for (i, p) in ps.0.iter().enumerate() {
-                for other in &ps.0[i + 1..] {
-                    if !p
-                        .bounding_rect()
-                        .zip(other.bounding_rect())
-                        .is_some_and(|(a, b)| a.intersects(&b))
-                    {
+                for hit in index.locate_in_envelope_intersecting(polygon_bounds(p)) {
+                    if hit.value <= i {
                         continue;
                     }
-                    let r = p.relate(other);
+                    let r = p.relate(&ps.0[hit.value]);
                     if r.get(CoordPos::Inside, CoordPos::Inside) == Dimensions::TwoDimensional
                         || r.get(CoordPos::OnBoundary, CoordPos::OnBoundary)
                             == Dimensions::OneDimensional
@@ -868,6 +912,65 @@ fn union_polygons(polygons: &[&geo::Polygon<f64>]) -> Result<geo::MultiPolygon<f
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn indexed_validity_keeps_disjoint_parts_and_rejects_late_overlap() -> Result<()> {
+        let polygons: Vec<_> = (0..100)
+            .map(|i| {
+                geo::Rect::new(
+                    geo::coord! {x:i as f64*3.,y:0.},
+                    geo::coord! {x:i as f64*3.+1.,y:1.},
+                )
+                .to_polygon()
+            })
+            .collect();
+        let mut geometry = Geometry(geo::MultiPolygon(polygons).into());
+        assert!(geometry.is_valid()?);
+        let geo::Geometry::MultiPolygon(parts) = &mut geometry.0 else {
+            unreachable!()
+        };
+        parts.0.push(parts.0[99].clone());
+        assert!(!geometry.is_valid()?);
+        let valid = Geometry::new_from_wkt(
+            "POLYGON ((0 0,10 0,10 10,0 10,0 0),(1 1,2 1,2 2,1 2,1 1),(5 5,6 5,6 6,5 6,5 5))",
+        )?;
+        assert!(valid.is_valid()?);
+        let nested = Geometry::new_from_wkt(
+            "POLYGON ((0 0,10 0,10 10,0 10,0 0),(1 1,9 1,9 9,1 9,1 1),(5 5,6 5,6 6,5 6,5 5))",
+        )?;
+        assert!(!nested.is_valid()?);
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_overlap_matches_full_intersection_at_collinear_ties() {
+        for scale in [1., 1e100] {
+            let values = [-2., -1., -f64::EPSILON, -0., 0., f64::EPSILON, 1., 2.];
+            let shared = geo::coord! {x:0.,y:-0.};
+            for &x in &values {
+                for &y in &values {
+                    for &u in &values {
+                        for &v in &values {
+                            let a = geo::Line::new(geo::coord! {x:x*scale,y:y*scale}, shared);
+                            let b = geo::Line::new(shared, geo::coord! {x:u*scale,y:v*scale});
+                            if a.start == a.end || b.start == b.end {
+                                continue;
+                            }
+                            for (a, b) in [
+                                (a, b),
+                                (b, a),
+                                (geo::Line::new(a.end, a.start), b),
+                                (a, geo::Line::new(b.end, b.start)),
+                            ] {
+                                let expected = matches!(geo::line_intersection::line_intersection(a,b),Some(geo::line_intersection::LineIntersection::Collinear{intersection}) if intersection.start!=intersection.end);
+                                assert_eq!(adjacent_overlap(a, b), expected, "{a:?} {b:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn union_nodes_crossings_and_dissolves_reversed_overlaps() -> Result<()> {
         let source = Geometry::new_from_wkt(

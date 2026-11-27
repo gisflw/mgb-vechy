@@ -58,3 +58,17 @@ cached reads overlap other workers' statistics. Mask buffers avoid redundant
 copies. Three clean paired runs pass the native comparator, with elapsed ratio
 1.064 and RSS ratio 0.980. Formatting, Clippy, and all-target tests pass. The
 independent full serial BHAE pipeline and final five-pair matrix are next.
+
+Three-network qualification found remaining runtime failures in TDXHydro ROI,
+preparation, and sampling, and HydroSHEDS ROI. TDXHydro aggregation/terrain and
+all BHAE stages pass. No scientific mismatch was found. A later unchecked
+HydroSHEDS `.aux.xml` statistics sidecar caused the native baseline itself to
+fail strict metadata comparison; setting GDAL_PAM_ENABLED=NO makes the baseline
+compare its checksummed standalone products successfully, without editing any
+expected files or tolerances. The harness records that oracle environment.
+
+Indexed hole/part validity, borrowed geodesic traversal, arithmetic WKB sizing,
+and logical sparse staging tiles now pass all-target checks and native TDXHydro
+ROI/preparation comparisons. Sparse staging reduces physical output writes by
+about one third, but targeted timing still fails. Direct profiling is next;
+these measurements do not constitute performance acceptance.

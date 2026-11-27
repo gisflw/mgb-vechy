@@ -50,3 +50,7 @@ The Linux harness samples other processes' CPU use and repeats a measurement
 when they consume more than half a core on average. This rule applies equally
 to both executables and is independent of their measured speed; rejected runs
 retain their measurements and comparison logs.
+The native oracle runs with `GDAL_PAM_ENABLED=NO`: frozen manifests checksum
+the standalone products, while later desktop GIS statistics in `.aux.xml`
+sidecars are outside those checksums. Embedded metadata remains compared
+strictly, and expected files and numerical tolerances are unchanged.

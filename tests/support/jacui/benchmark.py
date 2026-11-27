@@ -125,6 +125,8 @@ def main():
     if args.pairs < 1 or args.workers < 1:
         parser.error("pairs and workers must be positive")
     output.mkdir(parents=True, exist_ok=False)
+    # Frozen manifests checksum standalone files, excluding later GIS PAM statistics.
+    oracle_env = {**os.environ, "GDAL_PAM_ENABLED": "NO"}
     common = [str(args.oracle.resolve()), "--fixture", str(args.fixture.resolve())]
     sources = {"baseline": args.baseline.resolve(), "candidate": args.candidate.resolve()}
     snapshots = output / "executables"
@@ -136,7 +138,7 @@ def main():
         shutil.copy2(source, destination)
         binaries[name] = destination
         provenance[name] = {"source": str(source), "sha256": hashlib.sha256(destination.read_bytes()).hexdigest()}
-    summary = {"workers": args.workers, "pairs": args.pairs, "max_external_cpu_cores": args.max_external_cpu, "executables": provenance, "measurements": {}}
+    summary = {"workers": args.workers, "pairs": args.pairs, "max_external_cpu_cores": args.max_external_cpu, "oracle_environment": {"GDAL_PAM_ENABLED": "NO"}, "executables": provenance, "measurements": {}}
     for network in args.networks:
         for stage in args.stages:
             values = {name: [] for name in binaries}
@@ -161,7 +163,7 @@ def main():
                         ]
                         with (run / "run.log").open("w") as log:
                             subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True,
-                                           env={**os.environ, "MGB_BENCH_MAX_EXTERNAL_CPU": str(args.max_external_cpu)})
+                                           env={**oracle_env, "MGB_BENCH_MAX_EXTERNAL_CPU": str(args.max_external_cpu)})
                         signature = []
                         for file in sorted(products.iterdir()):
                             if file.suffix in {".tif", ".fgb", ".csv"}:
@@ -177,7 +179,7 @@ def main():
                             else:
                                 subprocess.run(common + ["compare", "--network", network, "--stage", stage,
                                                "--output-dir", str(products)], stdout=log,
-                                               stderr=subprocess.STDOUT, check=True)
+                                               stderr=subprocess.STDOUT, check=True, env=oracle_env)
                                 validated_signatures[name].add(signature)
                         result = json.loads((measurements / (stage + ".json")).read_text())
                         clean = result["external_cpu_cores"] <= args.max_external_cpu

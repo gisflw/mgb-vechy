@@ -280,6 +280,9 @@ fn tiled_staging_preserves_overlapping_windows_and_edge_padding() -> Result<()> 
         (2, 0, 0, 1031, 519, -3),
         (1, 511, 511, 520, 8, 19),
         (2, 1020, 510, 11, 9, 42),
+        (1, 0, 0, 512, 512, 0),
+        (2, 0, 0, 1031, 519, 0),
+        (2, 510, 510, 521, 9, -11),
     ] {
         source.rasterband(band)?.write(
             (x, y),

@@ -151,6 +151,7 @@ struct ScratchFile {
     file: File,
     tile: Option<(usize, usize)>,
     buffer: Vec<u8>,
+    populated: Vec<bool>,
 }
 impl ScratchFile {
     fn new(file: File, tile: Option<(usize, usize)>) -> Self {
@@ -158,6 +159,7 @@ impl ScratchFile {
             file,
             tile,
             buffer: Vec::new(),
+            populated: Vec::new(),
         }
     }
     fn transfer(
@@ -176,34 +178,42 @@ impl ScratchFile {
             let tiles = across * height.div_ceil(th);
             let tile_bytes = tw * th * stride;
             self.buffer.resize(tile_bytes, 0);
+            self.populated
+                .resize(self.populated.len().max((band + 1) * tiles), false);
             for ty in y / th..(y + h).div_ceil(th) {
                 for tx in x / tw..(x + w).div_ceil(tw) {
                     let (left, right) = (x.max(tx * tw), (x + w).min((tx + 1) * tw));
                     let (top, bottom) = (y.max(ty * th), (y + h).min((ty + 1) * th));
-                    let offset = ((band * tiles + ty * across + tx) * tile_bytes) as u64;
-                    // Whole tiles can be overwritten without reading their previous contents.
-                    if !write
-                        || left != tx * tw
-                        || right != (tx + 1) * tw
-                        || top != ty * th
-                        || bottom != (ty + 1) * th
-                    {
+                    let index = band * tiles + ty * across + tx;
+                    let offset = (index * tile_bytes) as u64;
+                    let was_populated = self.populated[index];
+                    if was_populated {
                         self.file.seek(SeekFrom::Start(offset))?;
                         self.file.read_exact(&mut self.buffer)?;
+                    } else {
+                        self.buffer.fill(0);
                     }
+                    let mut changed = false;
                     for row in top..bottom {
                         let a = ((row - ty * th) * tw + left - tx * tw) * stride;
                         let b = ((row - y) * w + left - x) * stride;
                         let n = (right - left) * stride;
                         if write {
-                            self.buffer[a..a + n].copy_from_slice(&bytes[b..b + n]);
+                            if self.buffer[a..a + n] != bytes[b..b + n] {
+                                self.buffer[a..a + n].copy_from_slice(&bytes[b..b + n]);
+                                changed = true;
+                            }
                         } else {
                             bytes[b..b + n].copy_from_slice(&self.buffer[a..a + n]);
                         }
                     }
-                    if write {
-                        self.file.seek(SeekFrom::Start(offset))?;
-                        self.file.write_all(&self.buffer)?;
+                    if write && changed {
+                        let nonzero = self.buffer.iter().any(|&byte| byte != 0);
+                        self.populated[index] = nonzero;
+                        if nonzero {
+                            self.file.seek(SeekFrom::Start(offset))?;
+                            self.file.write_all(&self.buffer)?;
+                        }
                     }
                 }
             }

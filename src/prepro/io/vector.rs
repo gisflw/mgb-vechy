@@ -379,7 +379,7 @@ impl GeodesicMetric {
             transformed = geometry.transform(&self.transform)?;
             &transformed
         };
-        let value = self.parts(geographic, polygon)?;
+        let value = self.parts(&geographic.0, polygon)?;
         let value = if polygon {
             value.abs() / 1e6
         } else {
@@ -388,42 +388,75 @@ impl GeodesicMetric {
         ensure!(value.is_finite() && value >= 0., "Invalid geodesic metric");
         Ok(value)
     }
-    fn parts(&self, geometry: &Geometry, polygon: bool) -> Result<f64> {
-        if geometry.geometry_count() > 0 {
-            let mut value = 0.;
-            for i in 0..geometry.geometry_count() {
-                value += self.parts(&geometry.get_geometry(i), polygon)?;
+    fn parts(&self, geometry: &wbvector::Geometry, polygon: bool) -> Result<f64> {
+        use wbvector::Geometry as G;
+        match geometry {
+            G::Point(p) => self.coordinates(std::slice::from_ref(p), polygon),
+            G::LineString(points) => self.coordinates(points, polygon),
+            G::Polygon {
+                exterior,
+                interiors,
+            } => self.rings(exterior, interiors, polygon),
+            G::MultiPoint(_) => self.coordinates(&[], polygon),
+            G::MultiLineString(lines) => {
+                let mut value = 0.;
+                for line in lines {
+                    value += self.coordinates(line, polygon)?;
+                }
+                Ok(value)
             }
-            return Ok(value);
+            G::MultiPolygon(polygons) => {
+                let mut value = 0.;
+                for (exterior, interiors) in polygons {
+                    value += self.rings(exterior, interiors, polygon)?;
+                }
+                Ok(value)
+            }
+            G::GeometryCollection(geometries) => {
+                let mut value = 0.;
+                for geometry in geometries {
+                    value += self.parts(geometry, polygon)?;
+                }
+                Ok(value)
+            }
         }
-        let count = geometry.point_count();
-        let point = |i| -> Result<(f64, f64, f64)> {
-            let point = geometry.get_point(i as i32);
-            ensure!(
-                point.0.is_finite() && point.1.is_finite(),
-                "Non-finite geometry coordinates"
-            );
-            Ok(point)
-        };
+    }
+    fn rings(
+        &self,
+        exterior: &wbvector::Ring,
+        interiors: &[wbvector::Ring],
+        polygon: bool,
+    ) -> Result<f64> {
+        let mut value = 0.;
+        for ring in std::iter::once(exterior).chain(interiors) {
+            value += self.coordinates(&ring.0, polygon)?;
+        }
+        Ok(value)
+    }
+    fn coordinates(&self, points: &[wbvector::Coord], polygon: bool) -> Result<f64> {
         if polygon {
             let mut area = PolygonArea::new(&self.geodesic, Winding::CounterClockwise);
-            for i in 0..count {
-                let (x, y, _) = point(i)?;
-                area.add_point(y, x);
+            for point in points {
+                ensure!(
+                    point.x.is_finite() && point.y.is_finite(),
+                    "Non-finite geometry coordinates"
+                );
+                area.add_point(point.y, point.x);
             }
             Ok(area.compute(true).1)
         } else {
             let mut value = 0.;
-            if count > 0 {
-                let mut previous = point(0)?;
-                for i in 1..count {
-                    let current = point(i)?;
-                    let step: f64 = self
-                        .geodesic
-                        .inverse(previous.1, previous.0, current.1, current.0);
+            let mut previous = None;
+            for point in points {
+                ensure!(
+                    point.x.is_finite() && point.y.is_finite(),
+                    "Non-finite geometry coordinates"
+                );
+                if let Some((x, y)) = previous {
+                    let step: f64 = self.geodesic.inverse(y, x, point.y, point.x);
                     value += step;
-                    previous = current;
                 }
+                previous = Some((point.x, point.y));
             }
             Ok(value)
         }

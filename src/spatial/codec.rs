@@ -96,15 +96,44 @@ impl Sink for Vec<u8> {
         self.extend_from_slice(bytes);
     }
 }
-impl Sink for usize {
-    fn bytes(&mut self, bytes: &[u8]) {
-        *self += bytes.len();
-    }
-}
+/// Exact admission size without serializing every ordinate. Saturation makes an
+/// unrepresentable size fail the caller's checked memory reservation.
 pub fn size(g: &Geometry) -> usize {
-    let mut size = 0;
-    encode(g, &mut size);
-    size
+    let (z, m) = dimensions(g);
+    let stride = 8 * (2 + usize::from(z) + usize::from(m));
+    let coordinates = |points: &[Coord], close: bool| {
+        let count = points.len().saturating_add(usize::from(
+            close && points.first().is_some_and(|p| points.last() != Some(p)),
+        ));
+        4usize.saturating_add(count.saturating_mul(stride))
+    };
+    let polygon = |exterior: &Ring, interiors: &[Ring]| {
+        std::iter::once(exterior)
+            .chain(interiors)
+            .fold(9usize, |n, ring| {
+                n.saturating_add(coordinates(&ring.0, true))
+            })
+    };
+    match g {
+        Geometry::Point(_) => 5 + stride,
+        Geometry::LineString(points) => 5usize.saturating_add(coordinates(points, false)),
+        Geometry::Polygon {
+            exterior,
+            interiors,
+        } => polygon(exterior, interiors),
+        Geometry::MultiPoint(points) => {
+            9usize.saturating_add(points.len().saturating_mul(5 + stride))
+        }
+        Geometry::MultiLineString(lines) => lines.iter().fold(9usize, |n, line| {
+            n.saturating_add(5usize.saturating_add(coordinates(line, false)))
+        }),
+        Geometry::MultiPolygon(polygons) => polygons
+            .iter()
+            .fold(9usize, |n, (e, h)| n.saturating_add(polygon(e, h))),
+        Geometry::GeometryCollection(geometries) => geometries
+            .iter()
+            .fold(9usize, |n, g| n.saturating_add(size(g))),
+    }
 }
 pub fn to_wkb(g: &Geometry) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(size(g));
@@ -275,6 +304,40 @@ fn encode(g: &Geometry, out: &mut impl Sink) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn admission_size_matches_encoded_empty_multipart_and_mixed_dimensions() -> Result<()> {
+        let a = Coord {
+            x: 1.,
+            y: 2.,
+            z: Some(3.),
+            m: None,
+        };
+        let b = Coord {
+            x: 4.,
+            y: 5.,
+            z: None,
+            m: Some(6.),
+        };
+        let geometries = vec![
+            Geometry::LineString(vec![]),
+            Geometry::Polygon {
+                exterior: Ring(vec![]),
+                interiors: vec![],
+            },
+            Geometry::MultiPoint(vec![a.clone(), b.clone()]),
+            Geometry::MultiLineString(vec![vec![], vec![a.clone(), b.clone()]]),
+            Geometry::MultiPolygon(vec![(
+                Ring(vec![a.clone(), b.clone(), a.clone()]),
+                vec![Ring(vec![])],
+            )]),
+            Geometry::GeometryCollection(vec![Geometry::Point(a), Geometry::LineString(vec![b])]),
+        ];
+        for geometry in geometries {
+            assert_eq!(size(&geometry), to_wkb(&geometry).len());
+        }
+        Ok(())
+    }
+
     #[test]
     fn source_ordinates_survive_wkt_and_wkb() -> Result<()> {
         for (tag, extras) in [("", ""), ("Z", " 3"), ("M", " 4"), ("ZM", " 3 4")] {
