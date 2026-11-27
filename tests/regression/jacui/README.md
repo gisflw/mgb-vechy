@@ -8,6 +8,8 @@ and runtime measurements.
 
 The Rust package implements all five preprocessing stages and provides
 regression tooling.
+The [Rust spatial migration report](rust_spatial_migration.md) preserves the
+GDAL/GEOS comparison results and paired performance measurements.
 The developer utility is separate from the production `mgb prepro` CLI:
 
 ```bash

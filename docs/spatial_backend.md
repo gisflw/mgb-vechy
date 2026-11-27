@@ -21,7 +21,8 @@ operations use XY. Temporary raster pixels use bounded tile buffers and sparse
 files, then stream through the COG writer.
 
 Preparation encodes independent COGs in bounded batches using one shared pool.
-The I/O limit and a conservative slab-memory estimate bound each batch. Codec
+The I/O limit and a conservative slab-memory estimate bound each batch. A
+budget that cannot admit one encoder fails before processing. Codec
 workers decrease as I/O coordinators increase, retaining the previous
 worker-plus-caller ceiling. Staging reads reuse typed row buffers. Sampling
 caches geographic row areas only when compensated longitude differences match,
@@ -46,6 +47,8 @@ Scale and offset metadata are not implicitly applied to stored samples.
 snapshots and their archive checksums. Changes must pass the synthetic fixtures
 and captured Jacui comparisons without changing expected products or tolerances.
 The preserved native comparator remains the independent migration oracle.
+The [migration validation report](../tests/regression/jacui/rust_spatial_migration.md)
+records scientific comparisons, stage timings, peak RSS, and dependency audits.
 
 The paired [benchmark harness](../tests/support/jacui/benchmark.py) snapshots
 both release executables, warms each stage, alternates execution order, records

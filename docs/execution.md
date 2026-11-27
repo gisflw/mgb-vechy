@@ -25,14 +25,16 @@ Reports also expose wall-clock phase timings for the CLI and progress callbacks.
 Dataset-sized raster and vector inputs are processed with
 bounded windows or complete-mini jobs; concurrent work is reduced to fit the
 configured managed-memory budget. One mini that cannot fit its required working
-memory fails with an estimated requirement. Configured GIS cache reservations
-and bounded application buffers are included; Allocator overhead, codec scratch, and
+memory fails with an estimated requirement. Raster cache reservations
+and bounded application buffers are included; allocator overhead, codec scratch, and
 operating-system overhead lie outside this estimate.
 
 Preparation and terrain inspect inputs with a 16 MiB raster block cache, then
 target one quarter of the memory budget, bounded to 16 MiB–8 GiB. The cache is
 further capped to leave coordinator buffers and one complete work item: a
 preparation window with collision workspace, or the largest terrain mini.
+Preparation also admits its final COG encoders before processing: one encoder
+must fit, and concurrent encoders share the admitted CPU and I/O limits.
 Insufficient budgets fail before processing. The selected cache is deducted
 before worker admission; the original process-wide raster cache setting is restored on
 exit, including failures. Temporary rasters remain disk-backed.
