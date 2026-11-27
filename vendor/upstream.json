@@ -1,0 +1,14 @@
+{
+  "terrio": {
+    "version": "0.10.0",
+    "archive_sha256": "598c95dbd045102cbc24136fcdf165cbece461cdffb2e4a30400e87c18183024"
+  },
+  "terrio-crs": {
+    "version": "0.3.0",
+    "archive_sha256": "4c88b2823724bc5e77166815a6c088796defb98f24f51580ddd7244578dab65e"
+  },
+  "flatgeobuf": {
+    "version": "6.0.1",
+    "archive_sha256": "440aaa920020917f3d52b61d82f871d945d9707cbec6c33a5c55a2d85b385121"
+  }
+}

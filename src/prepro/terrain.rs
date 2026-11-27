@@ -4,8 +4,8 @@ use super::{
     io::{self, attach_mask, read, staging_raster, windows},
     model::{Grid, Window},
 };
+use crate::spatial::{Dataset, raster::GdalType};
 use anyhow::{Context, Result, ensure};
-use gdal::{Dataset, Metadata, raster::GdalType};
 use geographiclib_rs::{Geodesic, InverseGeodesic};
 use serde::Serialize;
 use std::{
@@ -577,17 +577,10 @@ fn products(
         "LTND requires a geographic or projected CRS"
     );
     let mut target = source.geog_cs()?;
-    ensure!(
-        unsafe {
-            gdal_sys::OSRSetAngularUnits(
-                target.to_c_hsrs(),
-                c"degree".as_ptr(),
-                std::f64::consts::PI / 180.,
-            )
-        } == 0,
-        "Cannot normalize geographic CRS to degrees"
+    target.normalize_to_degrees()?;
+    target.set_axis_mapping_strategy(
+        crate::spatial::spatial_ref::AxisMappingStrategy::TraditionalGisOrder,
     );
-    target.set_axis_mapping_strategy(gdal::spatial_ref::AxisMappingStrategy::TraditionalGisOrder);
     let a = source.semi_major()?;
     let b = source.semi_minor()?;
     ensure!(
@@ -595,7 +588,7 @@ fn products(
         "Source CRS lacks usable ellipsoid"
     );
     let geodesic = Geodesic::new(a, (a - b) / a);
-    let crs_transform = gdal::spatial_ref::CoordTransform::new(&source, &target)?;
+    let crs_transform = crate::spatial::spatial_ref::CoordTransform::new(&source, &target)?;
     let n = z.len();
     let height = n / width;
     // Geographic grids share three edge lengths per row; compute each only once.
@@ -766,10 +759,7 @@ fn input_paths(spec: &TerrainSpec) -> Vec<&Path> {
     paths
 }
 fn open_inputs(spec: &TerrainSpec) -> Result<Vec<Dataset>> {
-    input_paths(spec)
-        .into_iter()
-        .map(|p| Ok(Dataset::open(p)?))
-        .collect()
+    input_paths(spec).into_iter().map(Dataset::open).collect()
 }
 #[derive(Clone, Copy)]
 struct Mini {
@@ -1040,12 +1030,7 @@ fn output_raster<T: GdalType>(
     )?;
     if name != "flow_direction.tif" {
         ds.set_metadata_item("units", "m", "")?;
-        ensure!(
-            unsafe {
-                gdal_sys::GDALSetRasterUnitType(ds.rasterband(1)?.c_rasterband(), c"m".as_ptr())
-            } == 0,
-            "Cannot set raster units"
-        );
+        ds.rasterband(1)?.set_unit("m")?;
     }
     if name == "ltnd.tif" {
         ds.set_metadata_item("distance_method", "geodesic", "")?;
@@ -1081,7 +1066,7 @@ fn write_patch<T: GdalType + Copy>(ds: &mut Dataset, patch: &Patch, values: &[T]
 }
 
 /// Create confined terrain products with complete-mini resident routing.
-/// Replacements require `overwrite`; GDAL's shared cache is restored on exit.
+/// Replacements require `overwrite`; the shared raster cache is restored on exit.
 pub fn create_terrain_dataset(spec: &TerrainSpec) -> Result<TerrainReport> {
     create_terrain_dataset_with_progress(spec, &|_| {})
 }
@@ -1208,7 +1193,7 @@ pub fn create_terrain_dataset_with_progress(
     };
     let mut validity = staging_raster::<u8>(staging.path(), "validity.tif", &grid)?;
     let mut reports = Vec::with_capacity(minis.len());
-    // Nearby windows reuse GDAL cache tiles during the shared-raster patch writes.
+    // Nearby windows reuse decoded raster tiles during the shared-raster patch writes.
     let state = Mutex::new(Admission {
         pending: mini_spatial_order(&minis).into(),
         bytes: 0,
@@ -1566,7 +1551,7 @@ mod tests {
             width: 3072,
             height: 2048,
             transform: [0., 1., 0., 2048., 0., -1.],
-            wkt: gdal::spatial_ref::SpatialRef::from_epsg(3857)?.to_wkt()?,
+            wkt: crate::spatial::spatial_ref::SpatialRef::from_epsg(3857)?.to_wkt()?,
         };
         let spec = TerrainSpec {
             overwrite: false,
@@ -1686,7 +1671,7 @@ mod tests {
                     let t = [
                         affine[2], affine[0], affine[1], affine[5], affine[3], affine[4],
                     ];
-                    let wkt = gdal::spatial_ref::SpatialRef::from_definition(
+                    let wkt = crate::spatial::spatial_ref::SpatialRef::from_definition(
                         case["crs"].as_str().unwrap(),
                     )?
                     .to_wkt()?;

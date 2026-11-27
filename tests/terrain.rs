@@ -1,9 +1,12 @@
-use anyhow::Result;
-use gdal::{
-    Dataset, DriverManager, Metadata,
+#[path = "../src/spatial/mod.rs"]
+mod spatial;
+
+use crate::spatial::{
+    Dataset, DriverManager,
     raster::{Buffer, GdalType, RasterCreationOptions},
     spatial_ref::SpatialRef,
 };
+use anyhow::Result;
 use mgb::prepro::{DirectionSource, TerrainSpec, create_terrain_dataset};
 use std::{fs, path::Path};
 
@@ -80,12 +83,7 @@ fn raster<T: Copy + GdalType>(
     ds.set_spatial_ref(&SpatialRef::from_epsg(3857)?)?;
     if metres {
         ds.set_metadata_item("units", "m", "")?;
-        assert_eq!(
-            unsafe {
-                gdal_sys::GDALSetRasterUnitType(ds.rasterband(1)?.c_rasterband(), c"m".as_ptr())
-            },
-            0
-        );
+        ds.rasterband(1)?.set_unit("m")?;
     }
     if let Some(index) = index {
         ds.set_metadata_item("mini_index", index, "")?;
@@ -325,8 +323,8 @@ fn rejects_invalid_inputs_before_publishing() -> Result<()> {
             "grid" => {
                 let mut ds = Dataset::open_ex(
                     &f.spec.dem,
-                    gdal::DatasetOptions {
-                        open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE,
+                    crate::spatial::DatasetOptions {
+                        open_flags: crate::spatial::GdalOpenFlags::GDAL_OF_UPDATE,
                         open_options: Some(&["IGNORE_COG_LAYOUT_BREAK=YES"]),
                         ..Default::default()
                     },
@@ -336,8 +334,8 @@ fn rejects_invalid_inputs_before_publishing() -> Result<()> {
             "mask-contract" => {
                 let ds = Dataset::open_ex(
                     &f.spec.dem,
-                    gdal::DatasetOptions {
-                        open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE,
+                    crate::spatial::DatasetOptions {
+                        open_flags: crate::spatial::GdalOpenFlags::GDAL_OF_UPDATE,
                         open_options: Some(&["IGNORE_COG_LAYOUT_BREAK=YES"]),
                         ..Default::default()
                     },
@@ -415,7 +413,7 @@ fn memory_budget_reduces_concurrency_without_changing_products() -> Result<()> {
     f.spec.memory_limit_mb = 81;
     let limited = mgb::prepro::create_terrain_dataset_with_progress(&f.spec, &|event| {
         if event.phase == "processing" {
-            let cache = unsafe { gdal_sys::GDALGetCacheMax64() };
+            let cache = terrio::block_cache::max_bytes();
             assert!(cache >= 16 * 1024 * 1024);
             assert!(cache < (81 * 1024 * 1024) / 4);
         }
@@ -452,10 +450,7 @@ fn oversized_complete_mini_fails_with_required_budget() -> Result<()> {
         }
         let mut band = ds.rasterband(1)?;
         if dem {
-            assert_eq!(
-                unsafe { gdal_sys::GDALSetRasterUnitType(band.c_rasterband(), c"m".as_ptr()) },
-                0
-            );
+            band.set_unit("m")?;
         }
         band.write(
             (0, 0),

@@ -50,23 +50,22 @@ Routing always covers each complete mini, so output window edges never become
 routing boundaries. `--routing-bytes-per-cell` adjusts the per-cell reservation
 used for each mini's bounding rectangle; each worker also reserves a fixed 32
 MiB. The reservation is an admission estimate, not a hard RSS limit, and must
-include headroom appropriate for graph growth and allocator use. GDAL/GEOS
-allocations and process overhead are outside the managed working-memory
+include headroom appropriate for graph growth and allocator use. Codec scratch and process overhead are outside the managed working-memory
 estimate.
 
 Mini jobs are admitted in top-left 512-pixel tile order to improve cache reuse
 when updating shared output rasters. The undrained report remains sorted by mini
 ID.
 
-GDAL uses a 16 MiB block cache during inspection, then targets one quarter of
+The raster cache uses 16 MiB during inspection, then targets one quarter of
 the budget (16 MiB–8 GiB). The allocation is capped to leave coordinator buffers
 and the largest complete mini's routing reservation, then deducted before
 admitting work. Temporary rasters remain disk-backed. Patch writes stay buffered;
 validity is flushed once before attaching masks, and output flushes are retained
-before COG generation and publication. The original GDAL cache limit is restored
+before COG generation and publication. The original raster cache limit is restored
 on exit, including failures.
 
-COGs use lossless ZSTD compression through the installed GDAL driver.
+COGs use lossless ZSTD compression through the pure Rust codec.
 
 Products are staged and published after processing and COG validation;
 publication failures restore replacements. Other stage files may share the

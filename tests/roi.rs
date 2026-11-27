@@ -1,8 +1,11 @@
-use anyhow::Result;
-use gdal::{
+#[path = "../src/spatial/mod.rs"]
+mod spatial;
+
+use crate::spatial::{
     Dataset,
-    vector::{FieldValue, LayerAccess, OGRFieldType},
+    vector::{FieldValue, OGRFieldType},
 };
+use anyhow::Result;
 use mgb::prepro::define_roi_dataset;
 use std::path::Path;
 
@@ -21,7 +24,7 @@ fn ordered_outlets_and_worker_determinism() -> Result<()> {
     assert_eq!(roi.source_count, 4);
     let ds = Dataset::open(&roi.segments)?;
     let mut layer = ds.layer(0)?;
-    assert!(layer.has_capability(gdal::vector::LayerCaps::OLCFastSpatialFilter));
+    assert!(layer.has_capability(crate::spatial::vector::LayerCaps::OLCFastSpatialFilter));
     let mut rows = Vec::new();
     for feature in layer.features() {
         rows.push((
@@ -114,10 +117,10 @@ fn source_identifier_types_and_filter_before_outlet_selection() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut spec = spec(temp.path());
         let id = match ty {
-            OGRFieldType::OFTInteger => FieldValue::IntegerValue(10),
+            OGRFieldType::OFTInteger => FieldValue::Integer(10),
             OGRFieldType::OFTInteger64 => integer(9_007_199_254_740_993),
-            OGRFieldType::OFTReal => FieldValue::RealValue(10.5),
-            _ => FieldValue::StringValue("010".into()),
+            OGRFieldType::OFTReal => FieldValue::Real(10.5),
+            _ => FieldValue::Text("010".into()),
         };
         spec.outlet_ids = vec![
             match ty {

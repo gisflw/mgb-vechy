@@ -1,0 +1,1765 @@
+// Written to match the behavior of:
+//   GDAL v3.13.3:
+//     gcore/gdalpamdataset.cpp
+//     gcore/rawdataset.cpp
+//     ogr/ogr_srs_esri.cpp
+// No code is translated from these sources.
+
+//! Helpers shared by terrio's own raster drivers: raw sample decoding and encoding, sidecar
+//! files, and building rasters.
+
+use crate::crs::SpatialRef;
+use crate::{Error, RasterDataset, Result};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use wbraster::raster::RasterData;
+use wbraster::{CrsInfo, DataType, Raster, RasterConfig};
+
+/// A complete finite JPEG quality in 1..=100, truncating fractional values for the encoder.
+/// Unlike GDAL 3.12.1's standalone JPEG parser, numeric prefixes are not accepted.
+pub(crate) fn jpeg_quality(value: &str) -> Result<u8> {
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|q| q.is_finite() && (1.0..=100.0).contains(q))
+        .map(|q| q as u8)
+        .ok_or_else(|| Error::InvalidArgument(format!("QUALITY={value} is not a legal value in the range 1-100.")))
+}
+
+/// How the bands of a raw raster are interleaved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Interleave {
+    /// Band sequential: every row of band 1, then band 2.
+    Bsq,
+    /// Band interleaved by line: row 1 of every band, then row 2.
+    Bil,
+    /// Band interleaved by pixel.
+    Bip,
+}
+
+impl Interleave {
+    /// The byte offset of sample `(band, row, col)` in a file with this layout, in samples.
+    fn index(self, band: usize, row: usize, col: usize, cols: usize, rows: usize, bands: usize) -> usize {
+        match self {
+            Self::Bsq => (band * rows + row) * cols + col,
+            Self::Bil => (row * bands + band) * cols + col,
+            Self::Bip => (row * cols + col) * bands + band,
+        }
+    }
+}
+
+/// A raw pixel layout.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Layout {
+    pub cols: usize,
+    pub rows: usize,
+    pub bands: usize,
+    pub data_type: DataType,
+    pub little_endian: bool,
+    pub interleave: Interleave,
+    /// Bytes to skip at the start of the file.
+    pub offset: usize,
+    /// Whether rows are stored bottom-up (SAGA).
+    pub bottom_up: bool,
+}
+
+macro_rules! typed {
+    ($dt:expr, $mac:ident) => {
+        match $dt {
+            DataType::U8 => $mac!(u8, U8),
+            DataType::I8 => $mac!(i8, I8),
+            DataType::U16 => $mac!(u16, U16),
+            DataType::I16 => $mac!(i16, I16),
+            DataType::U32 => $mac!(u32, U32),
+            DataType::I32 => $mac!(i32, I32),
+            DataType::U64 => $mac!(u64, U64),
+            DataType::I64 => $mac!(i64, I64),
+            DataType::F32 => $mac!(f32, F32),
+            DataType::F64 => $mac!(f64, F64),
+        }
+    };
+}
+
+/// Decodes raw samples into band-major raster data.
+pub(crate) fn decode(bytes: &[u8], l: &Layout) -> Result<RasterData> {
+    let size = l.data_type.size_bytes();
+    let n = l
+        .cols
+        .checked_mul(l.rows)
+        .and_then(|v| v.checked_mul(l.bands))
+        .ok_or_else(|| Error::InvalidData("raster dimensions overflow".into()))?;
+    let need = n.checked_mul(size).ok_or_else(|| Error::InvalidData("raster byte length overflow".into()))?;
+    let body = bytes.get(l.offset..).unwrap_or_default();
+    if body.len() < need {
+        return Err(Error::InvalidData(format!("expected {need} bytes of pixels, found {}", body.len())));
+    }
+    macro_rules! go {
+        ($t:ty, $v:ident) => {{
+            let mut out: Vec<$t> = vec![Default::default(); n];
+            for b in 0..l.bands {
+                for r in 0..l.rows {
+                    let file_row = if l.bottom_up { l.rows - 1 - r } else { r };
+                    for c in 0..l.cols {
+                        let i = l.interleave.index(b, file_row, c, l.cols, l.rows, l.bands) * size;
+                        let a: [u8; size_of::<$t>()] = body[i..i + size].try_into().unwrap_or_default();
+                        out[(b * l.rows + r) * l.cols + c] = if l.little_endian { <$t>::from_le_bytes(a) } else { <$t>::from_be_bytes(a) };
+                    }
+                }
+            }
+            RasterData::$v(out)
+        }};
+    }
+    Ok(typed!(l.data_type, go))
+}
+
+/// Encodes a raster's samples in a raw layout (the layout's size and type must be the raster's).
+pub(crate) fn encode(r: &Raster, l: &Layout) -> Vec<u8> {
+    let size = r.data_type.size_bytes();
+    let n = r.cols * r.rows * r.bands;
+    let mut out = vec![0u8; l.offset + n * size];
+    macro_rules! go {
+        ($t:ty, $v:ident) => {{
+            if let RasterData::$v(v) = &r.data {
+                for b in 0..r.bands {
+                    for row in 0..r.rows {
+                        let file_row = if l.bottom_up { r.rows - 1 - row } else { row };
+                        for c in 0..r.cols {
+                            let x = v[(b * r.rows + row) * r.cols + c];
+                            let i = l.offset + l.interleave.index(b, file_row, c, r.cols, r.rows, r.bands) * size;
+                            let bytes = if l.little_endian { x.to_le_bytes() } else { x.to_be_bytes() };
+                            out[i..i + size].copy_from_slice(&bytes);
+                        }
+                    }
+                }
+            }
+        }};
+    }
+    typed!(r.data_type, go);
+    out
+}
+
+/// A raw raster opened for its header: the dataset without pixels, and its samples' layout and
+/// file, from which a window reads only the rows it covers.
+pub(crate) struct RawRaster {
+    /// The dataset without pixels.
+    pub header: RasterDataset,
+    window: RawWindow,
+}
+
+/// Where the samples of a raw raster are read from.
+#[derive(Clone)]
+enum RawSource {
+    File(PathBuf),
+    #[cfg(remote)]
+    Http(crate::http::RangeReader),
+}
+
+/// A raw raster read by window, as GDAL's raw drivers read it: each row of each band a window
+/// covers is read at its offset in the data file, rows next to each other in one read.
+#[derive(Clone)]
+struct RawWindow {
+    source: RawSource,
+    layout: Layout,
+    /// The band stored for each band of the dataset, numbered from 0, when they differ (Idrisi
+    /// RGB24 stores blue first).
+    stored_bands: Option<Vec<usize>>,
+    /// The local files the raster is read from: its header and data files.
+    inputs: Vec<String>,
+    overviews: Option<Arc<RawOverviews>>,
+}
+
+struct RawOverviews {
+    reader: Mutex<crate::LazyRaster>,
+    /// Sizes in descending order and their level in the TIFF (`None` for its first image).
+    levels: Vec<((usize, usize), Option<usize>)>,
+}
+
+/// The most bytes read at once: rows next to each other are read together up to this size (a row
+/// is never split, so a row longer than this is read alone), so that a whole raster is read
+/// without holding its file in memory.
+const RAW_READ_BYTES: usize = 16 << 20;
+
+/// What the buffer of a raw raster's samples is called in an allocation's refusal.
+const RAW_SAMPLES: &str = "a raw raster's samples";
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes of raw data files read by this thread, for tests.
+    pub(crate) static RAW_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl RawRaster {
+    /// A raw raster whose samples are in `data` with `layout`, described by `header` (a dataset
+    /// without pixels), read from the files `inputs` besides `data`. Fails, as reading it whole
+    /// would, when the file is too short to hold the samples.
+    pub(crate) fn open(header: RasterDataset, data: &Path, layout: Layout, inputs: &[&Path]) -> Result<Self> {
+        check_len(&layout, std::fs::metadata(data)?.len())?;
+        let mut files: Vec<String> =
+            std::iter::once(data).chain(inputs.iter().copied()).map(|p| p.to_string_lossy().into_owned()).collect();
+        files.dedup();
+        let source = RawSource::File(data.to_path_buf());
+        Ok(Self { header, window: RawWindow { source, layout, stored_bands: None, inputs: files, overviews: None } })
+    }
+
+    /// A raw raster whose samples are in a remote file, read with range requests.
+    #[cfg(remote)]
+    pub(crate) fn open_remote(header: RasterDataset, reader: crate::http::RangeReader, layout: Layout) -> Result<Self> {
+        check_len(&layout, reader.len())?;
+        Ok(Self {
+            header,
+            window: RawWindow { source: RawSource::Http(reader), layout, stored_bands: None, inputs: Vec::new(), overviews: None },
+        })
+    }
+
+    /// The band stored for each band of the dataset, numbered from 0.
+    pub(crate) fn with_stored_bands(mut self, bands: Vec<usize>) -> Self {
+        self.window.stored_bands = Some(bands);
+        self
+    }
+
+    /// Reads every sample: the dataset as read whole.
+    pub(crate) fn read(self) -> Result<RasterDataset> {
+        // What the header declares, before the samples are read (see `crate::declared`).
+        crate::declared::check_dataset(&self.header)?;
+        let mut ds = self.header;
+        let l = &self.window.layout;
+        let all: Vec<usize> = (1..=l.bands).collect();
+        ds.raster.data = self.window.read_window(crate::Window { x: 0, y: 0, width: l.cols, height: l.rows }, &all)?;
+        Ok(ds)
+    }
+
+    /// The raster to be read by window.
+    pub(crate) fn into_lazy(self) -> crate::LazyRaster {
+        crate::LazyRaster::from_source(self.header, Box::new(self.window))
+    }
+
+    /// Attaches a local TIFF pyramid to a raw raster opened for window reads.
+    pub(crate) fn attach_ovr(&mut self, path: &Path) -> Result<()> {
+        if crate::config::sidecars_disabled() {
+            return Ok(());
+        }
+        let ovr = crate::cog::ovr_path(path);
+        if crate::formats::check_driver_allowed("GTiff", &ovr.to_string_lossy(), crate::formats::Kind::Raster).is_err() {
+            return Ok(());
+        }
+        crate::declared::check_dataset(&self.header)?;
+        let layout = &self.window.layout;
+        if let Some(mut reader) = crate::cog::open_ovr(&ovr, (layout.bands, layout.data_type, false), crate::TiffReadLimits::from_config)? {
+            reader.find_sidecar_mask(&ovr.to_string_lossy())?;
+            self.window.inputs.extend(reader.file_list()?);
+            let mut levels: Vec<_> = std::iter::once((reader.width(), reader.height()))
+                .chain(reader.overviews())
+                .enumerate()
+                .map(|(i, size)| (size, i.checked_sub(1)))
+                .collect();
+            levels.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+            self.window.overviews = Some(Arc::new(RawOverviews { reader: Mutex::new(reader), levels }));
+        }
+        Ok(())
+    }
+}
+
+/// Fails, as [`decode`] does, when a file of `len` bytes is too short for a layout's samples.
+fn check_len(l: &Layout, len: u64) -> Result<()> {
+    let too_large = || Error::InvalidData(format!("{} x {} x {} samples are too many", l.cols, l.rows, l.bands));
+    let n = l.cols.checked_mul(l.rows).and_then(|n| n.checked_mul(l.bands)).ok_or_else(too_large)?;
+    let bytes = n.checked_mul(l.data_type.size_bytes()).ok_or_else(too_large)? as u64;
+    let body = len.saturating_sub(l.offset as u64);
+    if body < bytes {
+        return Err(Error::InvalidData(format!("expected {bytes} bytes of pixels, found {body}")));
+    }
+    Ok(())
+}
+
+impl RawWindow {
+    /// Reads a window of some bands (numbered from 1), band after band.
+    fn read_window(&self, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        let l = &self.layout;
+        let size = l.data_type.size_bytes();
+        // The samples' buffer, sized from the file's header: checked against the memory the
+        // process can use, then allocated fallibly (an error rather than an abort).
+        let n = crate::dataset::fallible::len(&[window.width, window.height, bands.len()], RAW_SAMPLES)?;
+        crate::dataset::fallible::check_usable(n.checked_mul(size), || {
+            format!("{RAW_SAMPLES} ({} x {} x {})", window.width, window.height, bands.len())
+        })
+        .map_err(|message| Error::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, message)))?;
+        // The samples of a row of the window are `stride` samples apart in the file.
+        let stride = if l.interleave == Interleave::Bip { l.bands } else { 1 };
+        let span = if window.width == 0 { 0 } else { ((window.width - 1) * stride + 1) * size };
+        // Each row of each band read: its offset in the file and in the window, in file order.
+        // A window with no samples (zero width, or no bands) reads nothing, whatever its height: its
+        // rows are not listed, so a huge height cannot size the list. Otherwise every row is at
+        // most `n` (the width is at least 1), so `height * bands` is within the checked sample count.
+        let mut rows = Vec::new();
+        if n > 0 {
+            rows.reserve_exact(window.height * bands.len());
+            for (i, &b) in bands.iter().enumerate() {
+                let stored = self.stored_bands.as_ref().and_then(|s| s.get(b - 1).copied()).unwrap_or(b - 1);
+                for r in 0..window.height {
+                    let row = window.y + r;
+                    let file_row = if l.bottom_up { l.rows - 1 - row } else { row };
+                    let sample = l.interleave.index(stored, file_row, window.x, l.cols, l.rows, l.bands);
+                    rows.push((l.offset as u64 + (sample * size) as u64, (i * window.height + r) * window.width));
+                }
+            }
+        }
+        rows.sort_unstable();
+        macro_rules! go {
+            ($t:ty, $v:ident) => {{
+                let mut out: Vec<$t> = crate::dataset::fallible::filled(n, <$t>::default(), RAW_SAMPLES)?;
+                if span > 0 {
+                    self.for_each_row(&rows, span, |bytes, at| {
+                        for (k, v) in out[at..at + window.width].iter_mut().enumerate() {
+                            let i = k * stride * size;
+                            let a: [u8; size_of::<$t>()] = bytes[i..i + size].try_into().unwrap_or_default();
+                            *v = if l.little_endian { <$t>::from_le_bytes(a) } else { <$t>::from_be_bytes(a) };
+                        }
+                    })?;
+                }
+                RasterData::$v(out)
+            }};
+        }
+        Ok(typed!(l.data_type, go))
+    }
+
+    /// Reads the rows `(offset, index)` (sorted by offset) of `span` bytes each, calling `f` with
+    /// each row's bytes and index: rows next to each other in one read, up to `RAW_READ_BYTES`.
+    fn for_each_row(&self, rows: &[(u64, usize)], span: usize, mut f: impl FnMut(&[u8], usize)) -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        // Runs of rows that follow one another (or overlap, as the bands of a BIP row do).
+        let mut runs = Vec::new();
+        let mut i = 0;
+        while i < rows.len() {
+            let start = rows[i].0;
+            let mut end = start + span as u64;
+            let mut j = i + 1;
+            while j < rows.len() && rows[j].0 <= end && rows[j].0 + span as u64 - start <= RAW_READ_BYTES as u64 {
+                end = end.max(rows[j].0 + span as u64);
+                j += 1;
+            }
+            runs.push((i..j, start, end));
+            i = j;
+        }
+        let mut reader: Box<dyn ReadSeek> = match &self.source {
+            RawSource::File(p) => Box::new(std::fs::File::open(p)?),
+            #[cfg(remote)]
+            RawSource::Http(r) => Box::new(r.clone()),
+        };
+        let mut fetched = 0;
+        let mut buf = Vec::new();
+        for (k, (range, start, end)) in runs.iter().cloned().enumerate() {
+            if k >= fetched {
+                fetched = self.prefetch(&runs[k..])? + k;
+            }
+            // A run is at most `RAW_READ_BYTES`, or one row (as long as the header says): a row
+            // longer than the memory the process can use is refused, and the buffer allocated
+            // fallibly.
+            let len = usize::try_from(end - start).ok();
+            let len = crate::dataset::fallible::check_usable(len, || "a raw raster's row".to_string())
+                .map_err(|message| Error::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, message)))?;
+            if len > buf.capacity() {
+                buf.clear();
+                crate::dataset::fallible::reserve(&mut buf, len, "a raw raster's rows")?;
+            }
+            buf.resize(len, 0);
+            reader.seek(SeekFrom::Start(start))?;
+            reader.read_exact(&mut buf)?;
+            #[cfg(test)]
+            RAW_BYTES_READ.with(|c| c.set(c.get() + buf.len() as u64));
+            for &(offset, at) in &rows[range] {
+                let o = (offset - start) as usize;
+                f(&buf[o..o + span], at);
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetches the blocks of a remote file's next runs, over up to `RAW_READ_BYTES`, together
+    /// (runs a few blocks apart in one request) before they are read. Returns how many runs it
+    /// fetched: all of them for a local file.
+    fn prefetch(&self, runs: &[(std::ops::Range<usize>, u64, u64)]) -> Result<usize> {
+        #[cfg(remote)]
+        if let RawSource::Http(r) = &self.source {
+            let start = runs.first().map_or(0, |(_, s, _)| *s);
+            let next = runs.iter().take_while(|(_, _, e)| e - start <= RAW_READ_BYTES as u64).count().max(1);
+            let ranges: Vec<(u64, u64)> = runs[..next].iter().map(|(_, s, e)| (*s, e - s)).collect();
+            r.prefetch(&ranges)?;
+            return Ok(next);
+        }
+        Ok(runs.len())
+    }
+}
+
+trait ReadSeek: std::io::Read + std::io::Seek {}
+impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
+
+impl crate::cog::WindowSource for RawWindow {
+    /// Raw reads open the file anew. Overview reads share the TIFF reader.
+    fn shared_clone(&self) -> Option<Box<dyn crate::cog::WindowSource>> {
+        Some(Box::new(self.clone()))
+    }
+
+    fn whole_read_keeps_metadata(&self) -> bool {
+        true
+    }
+
+    fn overviews(&self) -> Vec<(usize, usize)> {
+        self.overviews.as_ref().map_or_else(Vec::new, |ovr| ovr.levels.iter().map(|(size, _)| *size).collect())
+    }
+
+    fn level_sample_bits(&self, overview: Option<usize>) -> Option<u16> {
+        let ovr = self.overviews.as_ref()?;
+        ovr.reader.lock().ok()?.level_sample_bits(ovr.levels.get(overview?)?.1)
+    }
+
+    fn overview_band_nodata(&self, overview: usize, bands: &[usize], base: &crate::RasterDataset) -> Option<Vec<Option<f64>>> {
+        let ovr = self.overviews.as_ref()?;
+        Some(ovr.reader.lock().ok()?.level_band_nodata_inheriting(bands, ovr.levels.get(overview)?.1, base))
+    }
+
+    fn level_has_own_mask(&self, level: usize) -> bool {
+        let Some((ovr, index)) =
+            self.overviews.as_ref().and_then(|ovr| ovr.levels.get(level.checked_sub(1)?).map(|&(_, index)| (ovr, index)))
+        else {
+            return false;
+        };
+        ovr.reader.lock().is_ok_and(|reader| index.map_or_else(|| reader.has_mask(), |i| reader.level_has_own_mask(i)))
+    }
+
+    fn level_keeps_mask_flags(&self, level: usize) -> bool {
+        level == 0
+    }
+
+    fn read_mask(&mut self, level: usize, window: crate::Window) -> Result<Option<Vec<u8>>> {
+        let Some(i) = level.checked_sub(1) else { return Ok(None) };
+        let (ovr, overview) = self
+            .overviews
+            .as_ref()
+            .and_then(|ovr| ovr.levels.get(i).map(|&(_, index)| (ovr, index)))
+            .ok_or_else(|| Error::InvalidArgument(format!("no overview {i}")))?;
+        let mut reader = ovr.reader.lock().map_err(|_| Error::InvalidData("overview reader lock poisoned".into()))?;
+        reader.read_level_mask(window, overview)
+    }
+
+    /// A row, as GDAL's raw drivers' blocks.
+    fn block_size(&self) -> Option<(usize, usize)> {
+        Some((self.layout.cols, 1))
+    }
+
+    fn input_paths(&self) -> Result<Vec<String>> {
+        Ok(self.inputs.clone())
+    }
+
+    fn streamed(&self) -> Option<&dyn crate::cog::StreamedSource> {
+        Some(self)
+    }
+
+    fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        if let Some(i) = level.checked_sub(1) {
+            let (ovr, overview) = self
+                .overviews
+                .as_ref()
+                .and_then(|ovr| ovr.levels.get(i).map(|&(_, index)| (ovr, index)))
+                .ok_or_else(|| Error::InvalidArgument(format!("no overview {i}")))?;
+            let mut reader = ovr.reader.lock().map_err(|_| Error::InvalidData("overview reader lock poisoned".into()))?;
+            return reader.read_geotiff_samples(window, &crate::WindowOptions { bands: bands.to_vec(), overview });
+        }
+        self.read_window(window, bands)
+    }
+}
+
+impl crate::cog::StreamedSource for RawWindow {
+    fn inputs(&self) -> Vec<String> {
+        self.inputs.clone()
+    }
+
+    fn read_rows(&self, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        self.read_window(window, bands)
+    }
+}
+
+/// Builds a raster from band-major data and a north-up GDAL geotransform.
+pub(crate) fn make_raster(
+    cols: usize,
+    rows: usize,
+    bands: usize,
+    data: RasterData,
+    gt: [f64; 6],
+    crs: CrsInfo,
+    nodata: Option<f64>,
+) -> Result<Raster> {
+    let cfg = raster_config(cols, rows, bands, data.data_type(), gt, crs, nodata)?;
+    let mut r = crate::pixel::raster_from_data(cfg, data)?;
+    // A south-up grid (positive pixel height) keeps its origin at the top.
+    if gt[5] > 0.0 {
+        r.y_min = gt[3];
+    }
+    Ok(r)
+}
+
+/// The raster [`make_raster`] builds from samples of `data_type`, without them: its data buffer
+/// is empty.
+pub(crate) fn raster_header(
+    cols: usize,
+    rows: usize,
+    bands: usize,
+    data_type: DataType,
+    gt: [f64; 6],
+    crs: CrsInfo,
+    nodata: Option<f64>,
+) -> Result<Raster> {
+    if bands == 0 {
+        // The error (or empty raster) of a raster without bands.
+        return make_raster(cols, rows, 0, RasterData::new_filled(data_type, 0, 0.0), gt, crs, nodata);
+    }
+    let cfg = raster_config(cols, rows, bands, data_type, gt, crs, nodata)?;
+    Ok(Raster {
+        cols: cfg.cols,
+        rows: cfg.rows,
+        bands: cfg.bands,
+        x_min: cfg.x_min,
+        // A south-up grid (positive pixel height) keeps its origin at the top.
+        y_min: if gt[5] > 0.0 { gt[3] } else { cfg.y_min },
+        cell_size_x: cfg.cell_size,
+        cell_size_y: gt[5].abs(),
+        nodata: cfg.nodata,
+        data_type,
+        crs: cfg.crs,
+        metadata: cfg.metadata,
+        data: RasterData::new_filled(data_type, 0, 0.0),
+    })
+}
+
+fn raster_config(
+    cols: usize,
+    rows: usize,
+    bands: usize,
+    data_type: DataType,
+    gt: [f64; 6],
+    crs: CrsInfo,
+    nodata: Option<f64>,
+) -> Result<RasterConfig> {
+    if gt[2] != 0.0 || gt[4] != 0.0 {
+        return Err(Error::Unsupported("rotated geotransforms are not supported".into()));
+    }
+    Ok(RasterConfig {
+        cols,
+        rows,
+        bands,
+        x_min: gt[0],
+        y_min: gt[3] + gt[5] * rows as f64,
+        cell_size: gt[1],
+        cell_size_y: Some(gt[5].abs()),
+        nodata: nodata.unwrap_or(-9999.0),
+        data_type,
+        crs,
+        metadata: Vec::new(),
+    })
+}
+
+/// A raster's data converted to another type (values rounded and saturated for integers).
+pub(crate) fn convert(r: &Raster, to: DataType) -> Raster {
+    if r.data_type == to {
+        return r.clone();
+    }
+    let mut out = r.clone();
+    out.data = RasterData::from_f64_vec(to, r.data.to_f64_vec().into_iter().map(|v| if is_int(to) { v.round() } else { v }).collect());
+    out.data_type = to;
+    out
+}
+
+/// Whether a type is an integer type.
+pub(crate) fn is_int(t: DataType) -> bool {
+    !matches!(t, DataType::F32 | DataType::F64)
+}
+
+/// The file next to `path` with another extension, matching the extension's case when a file
+/// with either case exists.
+pub(crate) fn sibling(path: &Path, ext: &str) -> PathBuf {
+    let lower = path.with_extension(ext.to_ascii_lowercase());
+    if lower.exists() {
+        return lower;
+    }
+    let upper = path.with_extension(ext.to_ascii_uppercase());
+    if upper.exists() { upper } else { lower }
+}
+
+/// The CRS in a `.prj` file next to `path`, if there is one.
+pub(crate) fn read_prj(path: &Path) -> Option<CrsInfo> {
+    let text = std::fs::read_to_string(sibling(path, "prj")).ok()?;
+    crs_from_text(&text)
+}
+
+/// A literal CRS from stored metadata: WKT, a PROJ string or an authority reference.
+/// Dataset text must not name a local file to read for a definition.
+pub(crate) fn crs_from_text(text: &str) -> Option<CrsInfo> {
+    let text = text.trim();
+    // A WKT whose outermost node carries an EPSG identifier (WKT2 `ID`, WKT1 `AUTHORITY`).
+    if let Some(code) = root_epsg(text) {
+        // The registry's WKT for the code when the stored text is wbraster's or the registry's;
+        // otherwise the stored text, as for other WKT a file holds with a code.
+        let stored = CrsInfo { epsg: Some(code), wkt: Some(text.to_string()), proj4: None };
+        return Some(CrsInfo { epsg: Some(code), wkt: crate::crs::raster_crs_wkt(&stored), proj4: None });
+    }
+    let mut s = SpatialRef::parse_literal(text).ok()?;
+    if s.is_unknown() {
+        return None;
+    }
+    // The registry misidentifies some ESRI names (GCS_North_American_1983 as NAD83(2011)).
+    if let Some(code) = esri_name_epsg(text) {
+        s.epsg = Some(code);
+    } else if let Some(code) = s.epsg {
+        // ...and matches some custom CRSs to registered ones of another kind: keep a match only
+        // when both are projected, or both geographic.
+        let head = text.split('[').next().unwrap_or_default().trim().to_ascii_uppercase();
+        let projected = head.starts_with("PROJ");
+        let geographic = head.starts_with("GEOG");
+        let registered = SpatialRef::from_epsg(code).ok().and_then(|r| r.to_wbp().ok());
+        let ok = registered.is_some_and(|r| {
+            let kind = &r.projection.params().kind;
+            let geocentric = matches!(kind, wbprojection::ProjectionKind::Geocentric | wbprojection::ProjectionKind::Vertical);
+            !geocentric && ((projected && !r.is_geographic()) || (geographic && r.is_geographic()) || (!projected && !geographic))
+        });
+        if !ok {
+            s.epsg = None;
+        }
+    }
+    Some(CrsInfo { epsg: s.epsg, wkt: s.wkt.or_else(|| s.epsg.and_then(|c| crate::crs::epsg_crs_info(c).wkt)), proj4: s.proj4 })
+}
+
+/// The EPSG code in the identifier that closes a WKT's outermost node.
+fn root_epsg(wkt: &str) -> Option<u32> {
+    let body = wkt.trim_end().strip_suffix(']')?;
+    for key in ["ID[\"EPSG\",", "AUTHORITY[\"EPSG\",\""] {
+        if let Some(i) = body.rfind(key) {
+            let rest = &body[i + key.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let after = rest[digits.len()..].trim_start_matches('"');
+            // Only the identifier's closing bracket may follow.
+            if !digits.is_empty() && after.trim() == "]" {
+                return digits.parse().ok();
+            }
+        }
+    }
+    None
+}
+
+/// The EPSG code of a WKT whose outermost name is a common ESRI name, as GDAL writes them in
+/// `.prj` files.
+fn esri_name_epsg(wkt: &str) -> Option<u32> {
+    let start = wkt.find('"')? + 1;
+    let name = &wkt[start..start + wkt[start..].find('"')?];
+    let geographic = match name {
+        "GCS_WGS_1984" => Some(4326),
+        "GCS_North_American_1983" => Some(4269),
+        "GCS_North_American_1927" => Some(4267),
+        "GCS_ETRS_1989" => Some(4258),
+        "WGS_1984_Web_Mercator_Auxiliary_Sphere" => Some(3857),
+        _ => None,
+    };
+    if geographic.is_some() {
+        return geographic;
+    }
+    let utm = |prefix: &str| -> Option<(u32, bool)> {
+        let rest = name.strip_prefix(prefix)?;
+        let (zone, hemi) = rest.split_at(rest.len().checked_sub(1)?);
+        Some((zone.parse().ok()?, hemi == "N"))
+    };
+    match (utm("WGS_1984_UTM_Zone_"), utm("NAD_1983_UTM_Zone_"), utm("NAD_1927_UTM_Zone_")) {
+        (Some((z, true)), _, _) => Some(32600 + z),
+        (Some((z, false)), _, _) => Some(32700 + z),
+        (_, Some((z, true)), _) => Some(26900 + z),
+        (_, _, Some((z, true))) => Some(26700 + z),
+        _ => None,
+    }
+}
+
+/// A raster's CRS, identifying its EPSG code from its WKT only when the match is plausible (or
+/// else its ESRI code).
+pub(crate) fn spatial_ref(crs: &CrsInfo) -> SpatialRef {
+    let epsg = crs.epsg.or_else(|| crs.wkt.as_deref().and_then(crs_from_text).and_then(|c| c.epsg));
+    SpatialRef { epsg, wkt: crate::crs::raster_crs_wkt(crs), proj4: crs.proj4.clone(), esri: None }.with_esri()
+}
+
+/// The CRS as WKT that GDAL recognizes.
+pub(crate) fn esri_wkt(crs: &CrsInfo) -> Option<String> {
+    super::wkt::gdal_wkt(&spatial_ref(crs))
+}
+
+/// Writes a `.prj` file next to `path` when the CRS is known.
+pub(crate) fn write_prj(path: &Path, crs: &CrsInfo) -> Result<()> {
+    if let Some(w) = esri_wkt(crs) {
+        std::fs::write(path.with_extension("prj"), w)?;
+    }
+    Ok(())
+}
+
+/// Parses a number as GDAL does, accepting `nan` and `inf`.
+pub(crate) fn parse_f64(s: &str) -> Option<f64> {
+    let s = s.trim();
+    match s.to_ascii_lowercase().as_str() {
+        "nan" | "-nan" | "+nan" => Some(f64::NAN),
+        "inf" | "+inf" | "infinity" | "+infinity" => Some(f64::INFINITY),
+        "-inf" | "-infinity" => Some(f64::NEG_INFINITY),
+        _ => s.parse().ok(),
+    }
+}
+
+/// Formats a value so that it parses back to the same number of the raster's type.
+pub(crate) fn format_value(v: f64, t: DataType) -> String {
+    if v.is_nan() {
+        "nan".into()
+    } else if v.is_infinite() {
+        if v > 0.0 { "inf".into() } else { "-inf".into() }
+    } else if t == DataType::F32 {
+        format!("{}", v as f32)
+    } else {
+        format!("{v}")
+    }
+}
+
+/// Formats a number as C's `printf("%.<precision>g")` does (GDAL's metadata and histograms):
+/// `precision` significant digits, trailing zeros removed, scientific notation for exponents
+/// below -4 or from `precision` up.
+pub(crate) fn fmt_g(v: f64, precision: usize) -> String {
+    if v.is_nan() {
+        return if v.is_sign_negative() { "-nan".into() } else { "nan".into() };
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    let p = precision.max(1);
+    if v == 0.0 {
+        return if v.is_sign_negative() { "-0".into() } else { "0".into() };
+    }
+    // The exponent after rounding to `p` significant digits.
+    let sci = format!("{:.*e}", p - 1, v);
+    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let trim =
+        |s: &str| -> String { if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s.to_string() } };
+    if exp < -4 || exp >= p as i32 {
+        let sign = if exp < 0 { '-' } else { '+' };
+        format!("{}e{sign}{:02}", trim(mantissa), exp.abs())
+    } else {
+        trim(&format!("{:.*}", (p as i32 - 1 - exp).max(0) as usize, v))
+    }
+}
+
+/// What GDAL's `.aux.xml` sidecar (PAM) holds for formats that cannot store it themselves.
+#[derive(Debug, Default)]
+pub(crate) struct Pam {
+    /// The CRS.
+    pub crs: Option<CrsInfo>,
+    /// The geotransform.
+    pub geo_transform: Option<[f64; 6]>,
+    /// The first band's nodata value.
+    pub nodata: Option<f64>,
+    /// Direct dataset-level fallback, distinct from a band-1 declaration.
+    pub dataset_nodata: Option<f64>,
+    /// Explicit band nodata, with one-based band indices.
+    pub band_nodata: Vec<(usize, f64)>,
+    /// Band color interpretations (`ColorInterp`) other than `Undefined`, with one-based band
+    /// indices, as GDAL names them: `Alpha`, `Red`...
+    pub band_color_interp: Vec<(usize, String)>,
+}
+
+/// Reads the `.aux.xml` sidecar of a dataset, if there is one.
+pub(crate) fn read_pam(path: &Path) -> Option<Pam> {
+    if crate::config::sidecars_disabled() {
+        return None;
+    }
+    let mut aux = path.as_os_str().to_owned();
+    aux.push(".aux.xml");
+    Some(parse_pam(&String::from_utf8(crate::memfs::read(std::path::Path::new(&aux)).ok()?).ok()?))
+}
+
+/// Parses the text of a `.aux.xml` sidecar.
+pub(crate) fn parse_pam(xml: &str) -> Pam {
+    let element = |name: &str| -> Option<String> {
+        let start = xml.find(&format!("<{name}"))?;
+        let body = &xml[start..];
+        let open_end = body.find('>')? + 1;
+        let close = body.find(&format!("</{name}>"))?;
+        Some(xml_unescape(body[open_end..close].trim()))
+    };
+    let crs = element("SRS").and_then(|w| crs_from_text(&w));
+    let geo_transform = element("GeoTransform").and_then(|g| {
+        let v: Vec<f64> = g.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        <[f64; 6]>::try_from(v).ok()
+    });
+    let root = crate::ops::vrt::xml::parse(xml).ok();
+    let band_nodata: Vec<(usize, f64)> = root
+        .as_ref()
+        .map(|root| {
+            root.children
+                .iter()
+                .filter(|e| e.name == "PAMRasterBand")
+                .filter_map(|e| Some((e.attr("band")?.parse::<usize>().ok()?, parse_f64(&e.child("NoDataValue")?.text)?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let band_color_interp: Vec<(usize, String)> = root
+        .as_ref()
+        .map(|root| {
+            root.children
+                .iter()
+                .filter(|e| e.name == "PAMRasterBand")
+                .filter_map(|e| {
+                    // GDAL keeps the file's interpretation over an `Undefined` one.
+                    let name = crate::geotiff::color_interpretation(&e.child("ColorInterp")?.text);
+                    (name != "Undefined").then_some(())?;
+                    Some((e.attr("band")?.parse::<usize>().ok()?, name.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let dataset_nodata = root.as_ref().and_then(|root| root.child("NoDataValue").and_then(|e| parse_f64(&e.text)));
+    let nodata = band_nodata.iter().find(|(b, _)| *b == 1).map(|(_, v)| *v).or(dataset_nodata);
+    Pam { crs, geo_transform, nodata, dataset_nodata, band_nodata, band_color_interp }
+}
+
+/// Records differing band nodata for TIFF, which has only one embedded nodata tag.
+pub(crate) fn write_band_nodata_pam(path: &Path, values: &[Option<f64>]) -> Result<()> {
+    let mut aux = path.as_os_str().to_owned();
+    aux.push(".aux.xml");
+    let aux = Path::new(&aux);
+    use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+    let existing = match crate::memfs::read(aux) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => b"<PAMDataset/>".to_vec(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut reader = quick_xml::Reader::from_reader(existing.as_slice());
+    reader.config_mut().expand_empty_elements = true;
+    let mut writer = quick_xml::Writer::new(Vec::new());
+    let mut depth = 0usize;
+    let mut seen_root = false;
+    let mut band = None;
+    let mut seen = vec![false; values.len()];
+    let invalid = |e: quick_xml::Error| crate::Error::InvalidArgument(format!("invalid PAM XML: {e}"));
+    let write_nodata = |writer: &mut quick_xml::Writer<Vec<u8>>, value: Option<f64>| -> Result<()> {
+        if let Some(value) = value {
+            writer.write_event(Event::Start(BytesStart::new("NoDataValue")))?;
+            writer.write_event(Event::Text(BytesText::new(&super::gtiff_write::format_nodata(value))))?;
+            writer.write_event(Event::End(BytesEnd::new("NoDataValue")))?;
+        }
+        Ok(())
+    };
+    loop {
+        let event = reader.read_event().map_err(invalid)?;
+        match &event {
+            Event::Start(e) if (depth == 1 || depth == 2 && band.is_some()) && e.name().as_ref() == "NoDataValue" => {
+                reader.read_to_end(e.name()).map_err(invalid)?;
+                continue;
+            }
+            Event::Start(e) => {
+                if depth == 0 {
+                    if seen_root || e.name().as_ref() != "PAMDataset" {
+                        return Err(Error::InvalidData("expected one PAMDataset root".into()));
+                    }
+                    seen_root = true;
+                }
+                if depth == 1 && e.name().as_ref() == "PAMRasterBand" {
+                    band = e
+                        .attributes()
+                        .filter_map(std::result::Result::ok)
+                        .find(|a| a.key.as_ref() == "band")
+                        .and_then(|a| a.value.parse::<usize>().ok())
+                        .and_then(|b| b.checked_sub(1))
+                        .filter(|b| *b < values.len());
+                    if let Some(b) = band {
+                        seen[b] = true;
+                    }
+                }
+                depth += 1;
+            }
+            Event::End(_) => {
+                if depth == 2 {
+                    if let Some(b) = band.take() {
+                        write_nodata(&mut writer, values[b])?;
+                    }
+                } else if depth == 1 {
+                    for (b, value) in values.iter().enumerate().filter(|(b, _)| !seen[*b]) {
+                        let mut element = BytesStart::new("PAMRasterBand");
+                        let number = (b + 1).to_string();
+                        element.push_attribute(("band", number.as_str()));
+                        writer.write_event(Event::Start(element))?;
+                        write_nodata(&mut writer, *value)?;
+                        writer.write_event(Event::End(BytesEnd::new("PAMRasterBand")))?;
+                    }
+                }
+                depth = depth.checked_sub(1).ok_or_else(|| Error::InvalidData("unbalanced PAM XML".into()))?;
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        writer.write_event(event)?;
+    }
+    if depth != 0 || !seen_root {
+        return Err(Error::InvalidData("unclosed or missing PAMDataset root".into()));
+    }
+    crate::memfs::write(aux, writer.into_inner())?;
+    Ok(())
+}
+
+/// Writes the CRS to a `.aux.xml` sidecar, as GDAL does for formats without a CRS of their own.
+/// Without a CRS, the sidecar is removed instead (see [`write_pam_with`]).
+pub(crate) fn write_pam(path: &Path, crs: &CrsInfo) -> Result<()> {
+    write_pam_with(path, Some(crs), None, 0)
+}
+
+/// Writes a `.aux.xml` sidecar with a CRS and a nodata value for each of `bands` bands. When there
+/// is nothing to record, a sidecar already there is removed instead: it describes an image written
+/// earlier at `path`, and its CRS or nodata value would be read as the new image's. The sidecar is
+/// named after the whole file name, so no other image shares it.
+pub(crate) fn write_pam_with(path: &Path, crs: Option<&CrsInfo>, nodata: Option<f64>, bands: usize) -> Result<()> {
+    let mut aux = path.as_os_str().to_owned();
+    aux.push(".aux.xml");
+    match pam_xml(crs, nodata, bands) {
+        Some(xml) => std::fs::write(aux, xml)?,
+        None => match std::fs::remove_file(aux) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(pam_cleanup_error(path, e)),
+            _ => {}
+        },
+    }
+    Ok(())
+}
+
+/// Do not leave a newly replaced image readable beside stale PAM metadata on cleanup failure.
+/// Removing the output normally suffices. A directory may permit overwriting an existing file
+/// but not removing it; in that case truncate the writable output. Report mitigation failures too.
+fn pam_cleanup_error(path: &Path, cleanup: std::io::Error) -> Error {
+    match std::fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => return cleanup.into(),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return cleanup.into(),
+        Err(error) => {
+            return Error::Io(std::io::Error::new(
+                cleanup.kind(),
+                format!("{cleanup}; could not inspect the new output to invalidate it ({error})"),
+            ));
+        }
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => cleanup.into(),
+        Err(remove) if remove.kind() == std::io::ErrorKind::NotFound => cleanup.into(),
+        Err(remove) => match std::fs::OpenOptions::new().write(true).truncate(true).open(path) {
+            Ok(_) => cleanup.into(),
+            Err(invalidate) => Error::Io(std::io::Error::new(
+                cleanup.kind(),
+                format!("{cleanup}; could not remove the new output ({remove}) or invalidate it ({invalidate})"),
+            )),
+        },
+    }
+}
+
+/// The text of a `.aux.xml` sidecar with a CRS and a nodata value for each of `bands` bands;
+/// `None` when there is nothing to record.
+pub(crate) fn pam_xml(crs: Option<&CrsInfo>, nodata: Option<f64>, bands: usize) -> Option<String> {
+    let wkt = crs.and_then(esri_wkt);
+    if wkt.is_none() && (nodata.is_none() || bands == 0) {
+        return None;
+    }
+    let mut xml = String::from("<PAMDataset>\n");
+    if let Some(wkt) = wkt {
+        let wkt = xml_escape(&wkt);
+        xml.push_str(&format!("  <SRS dataAxisToSRSAxisMapping=\"1,2\">{wkt}</SRS>\n"));
+    }
+    if let Some(nd) = nodata {
+        for b in 1..=bands {
+            xml.push_str(&format!(
+                "  <PAMRasterBand band=\"{b}\">\n    <NoDataValue>{}</NoDataValue>\n  </PAMRasterBand>\n",
+                super::gtiff_write::format_nodata(nd)
+            ));
+        }
+    }
+    xml.push_str("</PAMDataset>\n");
+    Some(xml)
+}
+
+/// Decodes the five predefined XML entities.
+pub(crate) fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// Escapes `&`, `<`, `>` and `"` for XML text and attribute values; `'` is kept, as GDAL's
+/// metadata writers keep it. [`crate::drivers::vector::xml::escape`] also escapes `'`.
+pub(crate) fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// A raster whose geotransform is GDAL's default (no georeferencing).
+pub(crate) const NO_GEOTRANSFORM: [f64; 6] = [0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+/// Whether creation options leave a raster its geotransform: not with terrio's
+/// `GEOREFERENCED=NO`, given to a raster that has none (any value but `YES`, `TRUE`, `ON` or `1`,
+/// the last one given counting). Without a geotransform and without a CRS, a writer writes no
+/// georeferencing: no GeoTIFF tie point, GeoJP2 box or world file.
+pub(crate) fn georeferenced(creation_options: &[(String, String)]) -> bool {
+    creation_options
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("GEOREFERENCED"))
+        .is_none_or(|(_, v)| matches!(v.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1"))
+}
+
+/// Preserve a source's absent transform unless the output explicitly assigns one.
+pub(crate) fn keep_unreferenced(options: &mut crate::RasterWriteOptions, path: &str, present: bool) {
+    let driver = options.driver.or_else(|| crate::formats::RasterDriver::for_extension(path));
+    if matches!(
+        driver,
+        Some(
+            crate::formats::RasterDriver::GTiff
+                | crate::formats::RasterDriver::Cog
+                | crate::formats::RasterDriver::JP2
+                | crate::formats::RasterDriver::PNG
+                | crate::formats::RasterDriver::JPEG
+                | crate::formats::RasterDriver::WEBP
+        )
+    ) && !present
+        && options.geo_transform.is_none()
+        && !options.creation_options.iter().any(|(key, _)| key.eq_ignore_ascii_case("GEOREFERENCED"))
+    {
+        options.creation_options.push(("GEOREFERENCED".into(), "NO".into()));
+    }
+}
+
+/// Whether a raster written to a format that keeps its georeferencing beside the pixels (a
+/// GeoJP2 box, a world file) gets it: unless it has no geotransform (`georeferenced` false) and
+/// no CRS. A CRS alone is still written, with the raster's unit-pixel grid.
+pub(crate) fn writes_georeferencing(r: &Raster, georeferenced: bool) -> bool {
+    georeferenced || !spatial_ref(&r.crs).is_unknown()
+}
+
+/// GDAL's WKT of WGS 84 in latitude, longitude order (`SRS_WKT_WGS84_LAT_LONG`), which it gives
+/// the geolocation arrays of swaths.
+pub(crate) const WGS84_LAT_LONG_WKT: &str = "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]";
+
+/// Opens the file `path` for writing, creating it, without truncating a file already there: the
+/// writer overwrites it and ends it with [`Rewrite::finish`]. Truncating first would wait for the
+/// kernel to finish writing back the old pages, which stalls a write replacing a file written
+/// moments before; the file (its permissions, links and open handles) stays the same. A path that
+/// is not a regular file (`/dev/null`, a FIFO) is written as it was before, with no truncation.
+/// On Windows the file is still truncated when opened: a file another process maps cannot be
+/// shortened, so it is refused there, unchanged, rather than after its bytes are overwritten.
+///
+/// The file's first [`HEAD`] bytes, where formats with a signature put it (TIFF, BigTIFF, PNG,
+/// SQLite), are zeroed at once and written last, by [`Rewrite::finish`]: a write interrupted before
+/// (the process killed, the disk full) leaves no such file that opens as a raster of old and new
+/// bytes. Headerless data files rely on their header sidecar instead ([`write_headerless`]).
+pub(crate) fn create_replacing(path: impl AsRef<std::path::Path>) -> std::io::Result<Rewrite> {
+    rewrite(open_replacing(path)?)
+}
+
+/// The file `path` opened as [`create_replacing`] opens it, not yet changed (except on Windows,
+/// where the open truncates it).
+fn open_replacing(path: impl AsRef<std::path::Path>) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create(true).truncate(cfg!(windows)).open(path)
+}
+
+/// [`create_replacing`] of a file [`open_replacing`] opened.
+fn rewrite(file: std::fs::File) -> std::io::Result<Rewrite> {
+    use std::io::Write;
+    let meta = file.metadata()?;
+    let regular = meta.is_file();
+    let mut rewrite = Rewrite { file, regular, finished: false, head: [0; HEAD], head_len: 0, pos: 0, end: 0, synced: false };
+    if regular && meta.len() > 0 {
+        // Dropped on a failure here, the rewrite empties the file, as for any failed write.
+        rewrite.file.write_all(&[0; HEAD][..meta.len().min(HEAD as u64) as usize])?;
+    }
+    Ok(rewrite)
+}
+
+/// The leading bytes [`Rewrite`] holds back until [`Rewrite::finish`].
+const HEAD: usize = 16;
+
+/// A file being written over ([`create_replacing`]). Dropped before [`Self::finish`] (a failed
+/// write), a regular file is emptied, so no mix of new and old bytes is left that could read as a
+/// raster.
+pub(crate) struct Rewrite {
+    file: std::fs::File,
+    /// A regular file, which can be cut to length; a device or a FIFO cannot.
+    regular: bool,
+    finished: bool,
+    /// The bytes written at offsets below [`HEAD`], written to the file by [`Self::finish`].
+    head: [u8; HEAD],
+    head_len: usize,
+    /// The writer's position.
+    pos: u64,
+    /// The end of the bytes written so far, where [`Self::finish`] ends the file if the writer
+    /// sought back from it.
+    end: u64,
+    /// Whether the file's own position is `pos` (not after a write or a seek within the head).
+    synced: bool,
+}
+
+impl Rewrite {
+    /// Ends the file at the furthest byte written (or the current position, past it), dropping what
+    /// remains of the previous file, and writes its first bytes.
+    pub(crate) fn finish(&mut self) -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        if self.regular && !self.finished {
+            let end = self.pos.max(self.end);
+            self.file.seek(SeekFrom::Start(0))?;
+            self.file.write_all(&self.head[..self.head_len])?;
+            self.file.set_len(end)?;
+            self.file.seek(SeekFrom::Start(end))?;
+            self.synced = true;
+        }
+        self.finished = true;
+        Ok(())
+    }
+
+    /// Whether writes go to the file as they come: a device or FIFO, or a finished file.
+    fn direct(&self) -> bool {
+        !self.regular || self.finished
+    }
+}
+
+impl Drop for Rewrite {
+    fn drop(&mut self) {
+        if self.regular && !self.finished {
+            let _ = self.file.set_len(0);
+        }
+    }
+}
+
+impl std::io::Write for Rewrite {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use std::io::{Seek, SeekFrom};
+        if !self.direct() && self.pos < HEAD as u64 {
+            let at = self.pos as usize;
+            let n = buf.len().min(HEAD - at);
+            self.head[at..at + n].copy_from_slice(&buf[..n]);
+            self.head_len = self.head_len.max(at + n);
+            self.pos += n as u64;
+            self.end = self.end.max(self.pos);
+            self.synced = false;
+            return Ok(n);
+        }
+        if !self.direct() && !self.synced {
+            self.file.seek(SeekFrom::Start(self.pos))?;
+            self.synced = true;
+        }
+        let n = self.file.write(buf)?;
+        self.pos += n as u64;
+        self.end = self.end.max(self.pos);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl std::io::Seek for Rewrite {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        use std::io::SeekFrom;
+        let to = match pos {
+            _ if self.direct() => self.file.seek(pos)?,
+            SeekFrom::Start(n) => n,
+            SeekFrom::Current(d) => self
+                .pos
+                .checked_add_signed(d)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before the start"))?,
+            SeekFrom::End(_) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "seek from the end of a file being written over"));
+            }
+        };
+        self.pos = to;
+        self.synced = self.direct();
+        Ok(to)
+    }
+}
+
+/// The header sidecar at `path` opened for writing, unchanged, to be emptied before the new data of
+/// its headerless data file is written: a write interrupted in the data then leaves no header that
+/// would open the file as a raster of old and new bytes. `None` when there is none to empty
+/// (missing, or not a regular file).
+fn open_header(path: impl AsRef<std::path::Path>) -> std::io::Result<Option<std::fs::File>> {
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(f) if f.metadata()?.is_file() => Ok(Some(f)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`write_replacing`] for a headerless data file at `path` whose header sidecar `header` the
+/// caller writes after it. The header, then the data file, are first opened, so a write refused
+/// there (a read-only file) leaves both as they were; the header is then emptied and the data goes
+/// over the old. Elsewhere than on Windows the data file opens unchanged, so the
+/// header is emptied before any of its bytes change; on Windows that open truncates it, as
+/// [`create_replacing`] does, so a data file another process maps is refused before the header
+/// is emptied.
+pub(crate) fn write_headerless(
+    path: impl AsRef<std::path::Path>,
+    header: impl AsRef<std::path::Path>,
+    bytes: impl AsRef<[u8]>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let header = open_header(header)?;
+    // One open for the probe and the write: a second would wait on a FIFO whose reader left.
+    let data = open_replacing(path)?;
+    if let Some(f) = header {
+        f.set_len(0)?;
+    }
+    let mut file = rewrite(data)?;
+    file.write_all(bytes.as_ref())?;
+    file.finish()
+}
+
+/// [`std::fs::write`] through [`create_replacing`]: `bytes` written over the file at `path`.
+pub(crate) fn write_replacing(path: impl AsRef<std::path::Path>, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = create_replacing(path)?;
+    file.write_all(bytes.as_ref())?;
+    file.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A window with no samples reads nothing, however tall it is: a huge height does not size its
+    /// row list (the fuzzer's `raster_headers` target found this as a capacity overflow).
+    #[test]
+    fn a_window_without_samples_reads_nothing_however_tall() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raw.bin");
+        std::fs::write(&path, [0u8; 4]).unwrap();
+        let window = RawWindow {
+            source: RawSource::File(path),
+            layout: Layout {
+                cols: 2,
+                rows: 2,
+                bands: 1,
+                data_type: DataType::U8,
+                little_endian: true,
+                interleave: Interleave::Bsq,
+                offset: 0,
+                bottom_up: false,
+            },
+            stored_bands: None,
+            inputs: Vec::new(),
+            overviews: None,
+        };
+        let data = window.read_window(crate::Window { x: 0, y: 0, width: 0, height: usize::MAX / 2 }, &[1]).unwrap();
+        assert!(matches!(&data, RasterData::U8(samples) if samples.is_empty()));
+    }
+
+    /// A WKT whose root names an EPSG code is kept as stored, not replaced by the registry's text,
+    /// unless the stored text is the registry's or wbraster's generated WKT.
+    #[test]
+    fn a_root_epsg_wkt_keeps_its_stored_text() {
+        let stored = "GEOGCS[\"my WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],\
+            PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433],AUTHORITY[\"EPSG\",\"4326\"]]";
+        let info = crs_from_text(stored).unwrap();
+        assert_eq!(info.epsg, Some(4326));
+        assert_eq!(info.wkt.as_deref(), Some(stored));
+    }
+
+    /// Until finished, a file written over holds zeros where its signature goes, so an interrupted
+    /// write leaves nothing that opens as a raster; a patch of the header lands in the held bytes.
+    #[test]
+    fn a_rewrite_writes_its_signature_last() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.tif");
+        std::fs::write(&path, [b"II*\0".as_slice(), &[7u8; 60]].concat()).unwrap();
+        let mut w = create_replacing(&path).unwrap();
+        w.write_all(b"II*\0\0\0\0\0").unwrap();
+        w.write_all(&[1u8; 24]).unwrap();
+        let on_disk = std::fs::read(&path).unwrap();
+        assert_eq!(&on_disk[..HEAD], &[0u8; HEAD]);
+        assert_eq!(&on_disk[HEAD..32], &[1u8; 16]);
+        w.seek(SeekFrom::Start(4)).unwrap();
+        w.write_all(&[9, 0, 0, 0]).unwrap();
+        w.seek(SeekFrom::Start(32)).unwrap();
+        w.finish().unwrap();
+        let mut want = b"II*\0\x09\0\0\0".to_vec();
+        want.extend([1u8; 24]);
+        assert_eq!(std::fs::read(&path).unwrap(), want);
+    }
+
+    /// A header sidecar is emptied before its data file is written over; a missing one is fine.
+    #[test]
+    fn clearing_a_header_empties_it_and_skips_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, hdr) = (dir.path().join("a.bin"), dir.path().join("a.hdr"));
+        std::fs::write(&hdr, "NROWS 2\nNCOLS 2\n").unwrap();
+        write_headerless(&bin, &hdr, [2u8; 4]).unwrap();
+        assert_eq!(std::fs::metadata(&hdr).unwrap().len(), 0);
+        let missing = dir.path().join("missing.hdr");
+        write_headerless(&bin, &missing, [3u8; 4]).unwrap();
+        assert_eq!(std::fs::read(&bin).unwrap(), [3u8; 4]);
+        assert!(!missing.exists());
+    }
+
+    /// A data file that cannot be opened for writing, or a header that cannot be emptied, leaves
+    /// both as they were, so the old raster still opens; writable ones get the new data and an
+    /// emptied header (written again after).
+    #[test]
+    fn a_refused_data_file_or_header_keeps_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, hdr) = (dir.path().join("a.bin"), dir.path().join("a.hdr"));
+        std::fs::write(&bin, [1u8; 4]).unwrap();
+        std::fs::write(&hdr, "NROWS 2\nNCOLS 2\n").unwrap();
+        let read_only = |path: &std::path::Path, on: bool| {
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(on);
+            std::fs::set_permissions(path, perms).unwrap();
+        };
+        for refused in [&bin, &hdr] {
+            read_only(refused, true);
+            if std::fs::OpenOptions::new().write(true).open(refused).is_ok() {
+                return; // root, or a file system ignoring permissions: nothing is refused
+            }
+            assert!(write_headerless(&bin, &hdr, [2u8; 4]).is_err());
+            assert_eq!(std::fs::read_to_string(&hdr).unwrap(), "NROWS 2\nNCOLS 2\n");
+            assert_eq!(std::fs::read(&bin).unwrap(), [1u8; 4]);
+            read_only(refused, false);
+        }
+        write_headerless(&bin, &hdr, [2u8; 4]).unwrap();
+        assert_eq!(std::fs::read(&bin).unwrap(), [2u8; 4]);
+        assert_eq!(std::fs::metadata(&hdr).unwrap().len(), 0);
+    }
+
+    /// On Windows a file written over is truncated when it is opened, as `File::create` did: a file
+    /// another process maps cannot be shortened, so it is refused there before any byte changes.
+    #[cfg(windows)]
+    #[test]
+    fn a_rewrite_on_windows_truncates_at_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, hdr) = (dir.path().join("a.bil"), dir.path().join("a.hdr"));
+        std::fs::write(&bin, vec![7u8; 1000]).unwrap();
+        let rewrite = create_replacing(&bin).unwrap();
+        assert_eq!(std::fs::metadata(&bin).unwrap().len(), 0);
+        drop(rewrite);
+        std::fs::write(&bin, vec![7u8; 1000]).unwrap();
+        std::fs::write(&hdr, "NROWS 1\n").unwrap();
+        write_headerless(&bin, &hdr, [2u8; 4]).unwrap();
+        assert_eq!(std::fs::read(&bin).unwrap(), [2u8; 4]);
+    }
+
+    /// A writer that seeks back to patch earlier bytes and finishes there keeps what it wrote past
+    /// that point: the file ends at the furthest byte written.
+    #[test]
+    fn a_rewrite_finished_after_seeking_back_keeps_its_end() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.bin");
+        std::fs::write(&path, vec![7u8; 100]).unwrap();
+        let mut w = create_replacing(&path).unwrap();
+        w.write_all(&[1u8; 40]).unwrap();
+        w.seek(SeekFrom::Start(20)).unwrap();
+        w.write_all(&[2u8; 2]).unwrap();
+        w.finish().unwrap();
+        let mut want = vec![1u8; 40];
+        want[20..22].copy_from_slice(&[2, 2]);
+        assert_eq!(std::fs::read(&path).unwrap(), want);
+    }
+
+    /// A headerless raster written to a FIFO opens it once: a reader sees all of its bytes, not the
+    /// end of file a second open would leave it waiting after.
+    #[cfg(unix)]
+    #[test]
+    fn a_headerless_raster_streams_to_a_fifo_through_one_open() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let (fifo, hdr) = (dir.path().join("a.bil"), dir.path().join("a.hdr"));
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let reader = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                std::fs::File::open(fifo).unwrap().read_to_end(&mut bytes).unwrap();
+                bytes
+            })
+        };
+        let (done, wrote) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(write_headerless(&fifo, &hdr, [5u8; 8]).is_ok()));
+        assert_eq!(wrote.recv_timeout(std::time::Duration::from_secs(10)), Ok(true), "the write did not end");
+        assert_eq!(reader.join().unwrap(), [5u8; 8]);
+    }
+
+    /// A device is written over as before, with no truncation to fail on.
+    #[cfg(unix)]
+    #[test]
+    fn writes_replacing_a_device_need_no_truncation() {
+        write_replacing("/dev/null", b"terrio").unwrap();
+    }
+
+    #[test]
+    fn a_rewrite_dropped_unfinished_is_emptied() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.tif");
+        std::fs::write(&path, vec![7u8; 1000]).unwrap();
+        let mut rewrite = create_replacing(&path).unwrap();
+        rewrite.write_all(b"new").unwrap();
+        drop(rewrite);
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        std::fs::write(&path, vec![7u8; 1000]).unwrap();
+        let mut rewrite = create_replacing(&path).unwrap();
+        rewrite.write_all(b"new").unwrap();
+        rewrite.finish().unwrap();
+        drop(rewrite);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn pam_nodata_preserves_dataset_fallback_and_other_xml() {
+        let xml =
+            "<PAMDataset><NoDataValue>-9</NoDataValue><PAMRasterBand band=\"2\"><NoDataValue>-2</NoDataValue></PAMRasterBand></PAMDataset>";
+        assert_eq!(parse_pam(xml).nodata, Some(-9.));
+        assert_eq!(parse_pam(&xml.replace("<NoDataValue>-9</NoDataValue>", "")).nodata, None);
+        let metadata = "<Metadata domain=\"xml:test\">before<b attr=\"v\"/>after<![CDATA[<literal>]]><!--keep--></Metadata>";
+        let existing = format!(
+            "<PAMDataset>{metadata}<PAMRasterBand band=\"1\"><Description>band</Description><NoDataValue>-1</NoDataValue></PAMRasterBand><PAMRasterBand band=\"2\"/></PAMDataset>"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mount = crate::memfs::Mount::new(Vec::new()).unwrap();
+        for root in [dir.path(), mount.path()] {
+            let path = root.join("output.tif");
+            let aux = root.join("output.tif.aux.xml");
+            crate::memfs::write(&aux, &existing).unwrap();
+            write_band_nodata_pam(&path, &[None, Some(0.1), Some(-3.)]).unwrap();
+            let updated = String::from_utf8(crate::memfs::read(&aux).unwrap()).unwrap();
+            assert!(updated.contains(&metadata.replace("<b attr=\"v\"/>", "<b attr=\"v\"></b>")));
+            assert!(updated.contains("<Description>band</Description>"));
+            assert!(!updated.contains("<NoDataValue>-1</NoDataValue>"));
+            assert_eq!(parse_pam(&updated).band_nodata, vec![(2, 0.1), (3, -3.)]);
+            assert_eq!(parse_pam(&updated).nodata, None);
+            crate::memfs::write(&aux, "<PAMDataset/>").unwrap();
+            write_band_nodata_pam(&path, &[Some(-8.)]).unwrap();
+            assert_eq!(read_pam(&path).unwrap().nodata, Some(-8.));
+        }
+        let broken = dir.path().join("broken.tif");
+        crate::memfs::write(&dir.path().join("broken.tif.aux.xml"), "<PAMDataset><Metadata>").unwrap();
+        assert!(write_band_nodata_pam(&broken, &[Some(1.)]).is_err());
+    }
+
+    #[test]
+    fn formats_like_printf_g() {
+        assert_eq!(fmt_g(0.1, 8), "0.1");
+        assert_eq!(fmt_g(9.96921e36, 8), "9.96921e+36");
+        assert_eq!(fmt_g(123456789.0, 8), "1.2345679e+08");
+        assert_eq!(fmt_g(1e-5, 15), "1e-05");
+        assert_eq!(fmt_g(0.0001, 15), "0.0001");
+        assert_eq!(fmt_g(-2.5, 15), "-2.5");
+        assert_eq!(fmt_g(100.0, 3), "100");
+        assert_eq!(fmt_g(1000.0, 3), "1e+03");
+        assert_eq!(fmt_g(0.1f32 as f64, 8), "0.1");
+        assert_eq!(fmt_g(0.0, 15), "0");
+    }
+
+    #[test]
+    fn raw_layouts_round_trip() {
+        let data: Vec<i16> = (0..24).map(|i| i as i16 - 5).collect();
+        let r = make_raster(4, 3, 2, RasterData::I16(data.clone()), [0.0, 1.0, 0.0, 3.0, 0.0, -1.0], CrsInfo::default(), None).unwrap();
+        for interleave in [Interleave::Bsq, Interleave::Bil, Interleave::Bip] {
+            for (little, bottom_up) in [(true, false), (false, true)] {
+                let l = Layout {
+                    cols: 4,
+                    rows: 3,
+                    bands: 2,
+                    data_type: DataType::I16,
+                    little_endian: little,
+                    interleave,
+                    offset: 3,
+                    bottom_up,
+                };
+                let bytes = encode(&r, &l);
+                let RasterData::I16(back) = decode(&bytes, &l).unwrap() else { panic!() };
+                assert_eq!(back, data);
+            }
+        }
+    }
+
+    /// The samples of a raw raster are allocated fallibly, after a check against the memory the
+    /// process can use: a header whose grid holds more (a 64 GiB sparse data file here) is refused
+    /// with an error naming the buffer, where an infallible allocation ends the process.
+    #[test]
+    fn raw_samples_larger_than_the_usable_memory_are_refused() {
+        let (cols, rows) = (1usize << 18, 1usize << 18);
+        let usable = crate::dataset::fallible::usable_memory().unwrap_or(u64::MAX);
+        if (cols * rows) as u64 <= usable {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.bin");
+        std::fs::File::create(&path).unwrap().set_len((cols * rows) as u64).unwrap();
+        let l = Layout {
+            cols,
+            rows,
+            bands: 1,
+            data_type: DataType::U8,
+            little_endian: true,
+            interleave: Interleave::Bsq,
+            offset: 0,
+            bottom_up: false,
+        };
+        let header = raster_header(cols, rows, 1, DataType::U8, [0.0, 1.0, 0.0, 0.0, 0.0, -1.0], CrsInfo::default(), None).unwrap();
+        let raw = RawRaster::open(RasterDataset::with_driver(header, crate::formats::RasterDriver::EHdr, false), &path, l, &[]).unwrap();
+        let err = raw.read().map(|_| ()).unwrap_err().to_string();
+        assert!(err.contains("a raw raster's samples (262144 x 262144 x 1)") && err.contains("of memory the process can use"), "{err}");
+    }
+
+    /// Sets this process's soft limit `resource` to `bytes`, its hard limit kept (a process may not
+    /// raise a finite hard limit).
+    #[cfg(target_os = "linux")]
+    fn set_soft_limit(resource: libc::__rlimit_resource_t, bytes: u64) {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `limit` is a valid rlimit, written by the first call and read by the second.
+        assert_eq!(unsafe { libc::getrlimit(resource, &mut limit) }, 0);
+        limit.rlim_cur = bytes;
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { libc::setrlimit(resource, &limit) },
+            0,
+            "a soft limit of {bytes} bytes under a hard limit of {}",
+            limit.rlim_max
+        );
+    }
+
+    /// The address space this process has mapped (`VmSize`).
+    #[cfg(target_os = "linux")]
+    fn mapped_bytes() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let kb =
+            status.lines().find_map(|l| l.strip_prefix("VmSize:")).and_then(|v| v.trim().strip_suffix("kB")?.trim().parse::<u64>().ok());
+        kb.unwrap() * 1024
+    }
+
+    /// A raw raster of `cols` x `rows` x `bands` bytes in `interleave`, its data file at `path` sparse
+    /// but for the bytes `set` (offset, value).
+    #[cfg(target_os = "linux")]
+    fn sparse_raw(path: &Path, (cols, rows, bands): (usize, usize, usize), interleave: Interleave, set: &[(u64, u8)]) -> RawRaster {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::File::create(path).unwrap();
+        file.set_len((cols * rows * bands) as u64).unwrap();
+        for &(offset, value) in set {
+            file.write_all_at(&[value], offset).unwrap();
+        }
+        let l = Layout { cols, rows, bands, data_type: DataType::U8, little_endian: true, interleave, offset: 0, bottom_up: false };
+        let header = raster_header(cols, rows, bands, DataType::U8, [0.0, 1.0, 0.0, 0.0, 0.0, -1.0], CrsInfo::default(), None).unwrap();
+        RawRaster::open(RasterDataset::with_driver(header, crate::formats::RasterDriver::EHdr, false), path, l, &[]).unwrap()
+    }
+
+    /// The samples' buffer of a raw raster is allocated fallibly: a size that the check against the
+    /// usable memory lets through but the allocator cannot give is an error naming the buffer, where
+    /// an infallible allocation aborts the process. In a process of its own whose address-space
+    /// limit (the soft one, the hard one kept) leaves 64 MiB unmapped: a raster of as many samples
+    /// as the memory the process can use (that limit, which counts what is mapped already), its data
+    /// file sparse, is read whole.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raw_samples_the_allocator_cannot_give_are_an_error() {
+        crate::par::alone(120, || {
+            let dir = tempfile::tempdir().unwrap();
+            let limit = mapped_bytes() + (64 << 20);
+            set_soft_limit(libc::RLIMIT_AS, limit);
+            assert_eq!(crate::dataset::fallible::usable_memory(), Some(limit));
+            let cols = 1 << 16;
+            let rows = limit as usize / cols;
+            let raw = sparse_raw(&dir.path().join("samples.bin"), (cols, rows, 1), Interleave::Bsq, &[]);
+            let err = raw.read().map(|_| ()).unwrap_err().to_string();
+            assert_eq!(err, format!("cannot allocate {} bytes for a raw raster's samples", cols * rows));
+            true
+        });
+    }
+
+    /// A run of a raw raster's rows longer than the memory the process can use is refused before its
+    /// buffer is allocated: where the system overcommits memory, the allocation succeeds and the
+    /// process is killed as the buffer is filled. Rows next to each other are read together up to
+    /// 16 MiB, so a longer run is one row, and a band's row in a BIP raster spans the samples of every
+    /// band from its first sample to its last. In a process of its own whose resident-set limit
+    /// (which the usable memory counts, and Linux does not enforce) is 64 MiB: band 1 of the one row
+    /// of 32,768 samples of 4,096 bands (134,213,633 bytes from its first sample to its last) is
+    /// refused; of 1,024 bands (33,553,409 bytes), read. The data files are sparse.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_raw_row_longer_than_the_usable_memory_is_refused() {
+        crate::par::alone(120, || {
+            set_soft_limit(libc::RLIMIT_RSS, 64 << 20);
+            assert_eq!(crate::dataset::fallible::usable_memory(), Some(64 << 20));
+            let dir = tempfile::tempdir().unwrap();
+            let cols = 1 << 15;
+            let read = |bands: usize| -> Result<Vec<u8>> {
+                // Band 1's first and last samples.
+                let set = [(0, 7), (((cols - 1) * bands) as u64, 9)];
+                let raw = sparse_raw(&dir.path().join(format!("{bands}.bin")), (cols, 1, bands), Interleave::Bip, &set);
+                let options = crate::WindowOptions { bands: vec![1], overview: None };
+                let RasterData::U8(samples) = raw.into_lazy().read_window(crate::Window::new(0, 0, cols, 1), &options)?.raster.data else {
+                    panic!("bytes")
+                };
+                Ok(samples)
+            };
+            match read(4096) {
+                Err(e) => assert_eq!(
+                    e.to_string(),
+                    "a raw raster's row: 134213633 bytes, more than the 67108864 bytes of memory the process can use"
+                ),
+                Ok(samples) => panic!("a row of 134213633 bytes read: {} samples", samples.len()),
+            }
+            let samples = read(1024).unwrap();
+            assert_eq!((samples.len(), samples[0], samples[cols - 1]), (cols, 7, 9));
+            assert_eq!(samples[1..cols - 1].iter().filter(|&&v| v != 0).count(), 0);
+            true
+        });
+    }
+
+    #[test]
+    fn raw_windows_read_the_rows_they_cover() {
+        let (cols, rows, bands) = (7, 5, 3);
+        let data: Vec<i16> = (0..cols * rows * bands).map(|i| i as i16 * 3 - 50).collect();
+        let gt = [10.0, 1.0, 0.0, 20.0, 0.0, -1.0];
+        let r = make_raster(cols, rows, bands, RasterData::I16(data.clone()), gt, CrsInfo::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raw.bin");
+        for interleave in [Interleave::Bsq, Interleave::Bil, Interleave::Bip] {
+            for (little, bottom_up) in [(true, false), (false, true)] {
+                let l = Layout { cols, rows, bands, data_type: DataType::I16, little_endian: little, interleave, offset: 5, bottom_up };
+                std::fs::write(&path, encode(&r, &l)).unwrap();
+                let open = || {
+                    let header = raster_header(cols, rows, bands, DataType::I16, gt, CrsInfo::default(), None).unwrap();
+                    RawRaster::open(RasterDataset::with_driver(header, crate::formats::RasterDriver::EHdr, false), &path, l, &[]).unwrap()
+                };
+                // Read whole, as `decode` reads it.
+                let RasterData::I16(whole) = open().read().unwrap().raster.data else { panic!() };
+                assert_eq!(whole, data, "{interleave:?}");
+                let mut lazy = open().into_lazy();
+                for (x, y, w, h) in [(0, 0, cols, rows), (2, 1, 3, 2), (6, 4, 1, 1), (0, 3, cols, 2)] {
+                    for wanted in [vec![1, 2, 3], vec![3, 1], vec![2]] {
+                        let options = crate::WindowOptions { bands: wanted.clone(), overview: None };
+                        let RasterData::I16(got) = lazy.read_window(crate::Window::new(x, y, w, h), &options).unwrap().raster.data else {
+                            panic!()
+                        };
+                        let want: Vec<i16> = wanted
+                            .iter()
+                            .flat_map(|b| (y..y + h).flat_map(move |row| (x..x + w).map(move |c| ((b - 1) * rows + row) * cols + c)))
+                            .map(|i| data[i])
+                            .collect();
+                        assert_eq!(got, want, "{interleave:?} {little} {bottom_up} {x},{y} {w}x{h} {wanted:?}");
+                    }
+                }
+                // A band sequential window reads its samples and nothing else.
+                if interleave == Interleave::Bsq {
+                    let before = RAW_BYTES_READ.with(|c| c.get());
+                    lazy.read_window(crate::Window::new(2, 1, 3, 2), &crate::WindowOptions { bands: vec![2], overview: None }).unwrap();
+                    assert_eq!(RAW_BYTES_READ.with(|c| c.get()) - before, 3 * 2 * 2);
+                }
+            }
+        }
+        // A file too short for its samples fails to open, as it fails to be read whole.
+        let l = Layout {
+            cols,
+            rows,
+            bands,
+            data_type: DataType::I16,
+            little_endian: true,
+            interleave: Interleave::Bsq,
+            offset: 0,
+            bottom_up: false,
+        };
+        std::fs::write(&path, [0u8; 10]).unwrap();
+        let header = raster_header(cols, rows, bands, DataType::I16, gt, CrsInfo::default(), None).unwrap();
+        let err =
+            RawRaster::open(RasterDataset::with_driver(header, crate::formats::RasterDriver::EHdr, false), &path, l, &[]).err().unwrap();
+        assert_eq!(err.to_string(), decode(&[0u8; 10], &l).unwrap_err().to_string());
+    }
+
+    #[test]
+    fn raster_headers_are_rasters_without_samples() {
+        for gt in [[10.0, 2.0, 0.0, 20.0, 0.0, -3.0], [10.0, 2.0, 0.0, 20.0, 0.0, 3.0]] {
+            let crs = CrsInfo::from_epsg(4326);
+            let full = make_raster(4, 3, 2, RasterData::F32(vec![1.0; 24]), gt, crs.clone(), Some(-1.0)).unwrap();
+            let mut header = raster_header(4, 3, 2, DataType::F32, gt, crs, Some(-1.0)).unwrap();
+            assert_eq!(header.data.len(), 0);
+            header.data = full.data.clone();
+            assert_eq!(format!("{header:?}"), format!("{full:?}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod band_pam_tests {
+    #[test]
+    fn updates_disk_and_virtual_pam_without_reordering_mixed_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = crate::memfs::Mount::new([]).unwrap();
+        for root in [dir.path(), mount.path()] {
+            let path = root.join("raster.tif");
+            let aux = root.join("raster.tif.aux.xml");
+            let content = r#"<PAMDataset><SRS>EPSG:4326</SRS><!--keep--><Metadata><MDI key="text">before<Part/>after</MDI></Metadata><PAMRasterBand band="1"><NoDataValue>9</NoDataValue><Metadata><MDI key="STATISTICS_MINIMUM">2</MDI></Metadata></PAMRasterBand></PAMDataset>"#;
+            crate::memfs::write(&aux, content).unwrap();
+            super::write_band_nodata_pam(&path, &[Some(-1.), Some(-2.)]).unwrap();
+            let text = String::from_utf8(crate::memfs::read(&aux).unwrap()).unwrap();
+            assert!(text.contains("before<Part></Part>after"));
+            assert!(text.contains("<!--keep-->"));
+            assert!(text.contains("STATISTICS_MINIMUM"));
+            assert!(text.contains("<SRS>EPSG:4326</SRS>"));
+            assert_eq!(super::parse_pam(&text).band_nodata, vec![(1, -1.), (2, -2.)]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod dataset_pam_fallback_tests {
+    #[test]
+    fn dataset_fallback_applies_to_missing_band_declarations() {
+        let pam = super::parse_pam(
+            "<PAMDataset><NoDataValue>-10</NoDataValue><PAMRasterBand band=\"2\"><NoDataValue>-20</NoDataValue></PAMRasterBand></PAMDataset>",
+        );
+        let mut ds = crate::ops::build_raster(
+            crate::ops::Grid { width: 1, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] },
+            vec![vec![1.], vec![2.]],
+            wbraster::DataType::F64,
+            None,
+            &Default::default(),
+            crate::ops::convert_value,
+        )
+        .unwrap();
+        super::super::nodata::apply(pam, &mut ds);
+        assert_eq!(ds.band_nodata, vec![Some(-10.), Some(-20.)]);
+    }
+
+    #[test]
+    fn band_color_interpretations_apply_but_undefined_ones_do_not() {
+        // As GDAL 3.13 reads them: names in any case, `Undefined` and bands beyond the raster's
+        // left out.
+        let pam = super::parse_pam(
+            "<PAMDataset><PAMRasterBand band=\"1\"><ColorInterp>Undefined</ColorInterp></PAMRasterBand><PAMRasterBand band=\"2\"><ColorInterp>alpha</ColorInterp></PAMRasterBand><PAMRasterBand band=\"3\"><ColorInterp>Red</ColorInterp></PAMRasterBand></PAMDataset>",
+        );
+        assert_eq!(pam.band_color_interp, vec![(2, "Alpha".to_string()), (3, "Red".to_string())]);
+        let mut ds = crate::ops::build_raster(
+            crate::ops::Grid { width: 1, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] },
+            vec![vec![1.], vec![2.]],
+            wbraster::DataType::F64,
+            None,
+            &Default::default(),
+            crate::ops::convert_value,
+        )
+        .unwrap();
+        super::super::nodata::apply(pam, &mut ds);
+        let colors: Vec<Option<&str>> = ds.band_metadata.iter().map(|b| b.color_interp.as_deref()).collect();
+        assert_eq!(colors, [None, Some("Alpha")]);
+    }
+}
+
+/// `/proc/self/fd` is not unlinkable but its regular-file target can still be truncated.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn failed_pam_cleanup_invalidates_an_output_that_cannot_be_unlinked() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let mut output = tempfile::tempfile().unwrap();
+    output.write_all(b"new image with stale metadata").unwrap();
+    let path = std::path::PathBuf::from(format!("/proc/self/fd/{}", output.as_raw_fd()));
+    let error = pam_cleanup_error(&path, std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    assert!(matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied));
+    assert_eq!(output.metadata().unwrap().len(), 0);
+}

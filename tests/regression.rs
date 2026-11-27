@@ -1,15 +1,16 @@
+#[path = "../src/spatial/mod.rs"]
+mod spatial;
+
 #[path = "support/jacui/mod.rs"]
 mod jacui;
 
-use anyhow::Result;
-use gdal::{
-    DriverManager, Metadata,
+use crate::spatial::{
+    DriverManager,
     raster::{Buffer, GdalType, RasterCreationOptions},
     spatial_ref::SpatialRef,
-    vector::{
-        Feature, FieldDefn, Geometry, LayerAccess, LayerOptions, OGRFieldType, OGRwkbGeometryType,
-    },
+    vector::{Feature, FieldDefn, Geometry, LayerOptions, OGRFieldType, OGRwkbGeometryType},
 };
+use anyhow::Result;
 use jacui::{
     Network, Stage,
     compare::{compare_csv, compare_raster, compare_vector},
@@ -521,17 +522,40 @@ fn vector_checks_semantic_geometry_schema_ids_and_mini_order() {
 #[test]
 fn vector_schema_distinguishes_boolean_and_integer_fields() {
     let temp = tempfile::tempdir().unwrap();
-    let reference = temp.path().join("reference.geojson");
-    let actual = temp.path().join("actual.geojson");
-    let feature = |flag: Value| {
-        json!({
-            "type": "FeatureCollection",
-            "features": [{"type": "Feature", "properties": {"id": 1, "flag": flag},
-                "geometry": {"type": "Point", "coordinates": [0, 0]}}]
-        })
-    };
-    fs::write(&reference, feature(json!(true)).to_string()).unwrap();
-    fs::write(&actual, feature(json!(1)).to_string()).unwrap();
+    let reference = temp.path().join("reference.fgb");
+    let actual = temp.path().join("actual.fgb");
+    for (path, boolean) in [(&reference, true), (&actual, false)] {
+        let mut dataset = DriverManager::get_driver_by_name("FlatGeobuf")
+            .unwrap()
+            .create_vector_only(path)
+            .unwrap();
+        let crs = SpatialRef::from_epsg(4326).unwrap();
+        let layer = dataset
+            .create_layer(LayerOptions {
+                name: "flags",
+                srs: Some(&crs),
+                ty: OGRwkbGeometryType::wkbPoint,
+                ..Default::default()
+            })
+            .unwrap();
+        FieldDefn::new("id", OGRFieldType::OFTInteger64)
+            .unwrap()
+            .add_to_layer(&layer)
+            .unwrap();
+        let mut flag = FieldDefn::new("flag", OGRFieldType::OFTInteger).unwrap();
+        if boolean {
+            flag.set_subtype(1);
+        }
+        flag.add_to_layer(&layer).unwrap();
+        let mut feature = Feature::new(layer.defn()).unwrap();
+        feature.set_field_integer64(0, 1).unwrap();
+        feature.set_field_integer(1, 1).unwrap();
+        feature
+            .set_geometry(Geometry::from_wkt("POINT (0 0)").unwrap())
+            .unwrap();
+        feature.create(&layer).unwrap();
+        dataset.flush_cache().unwrap();
+    }
     let error = compare_vector(&actual, &reference).unwrap_err();
     assert!(error.to_string().contains("field names/types/order"));
 }

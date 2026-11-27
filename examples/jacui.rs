@@ -1,4 +1,7 @@
 //! Developer tooling, intentionally separate from the production CLI.
+#[path = "../src/spatial/mod.rs"]
+mod spatial;
+
 #[path = "../tests/support/jacui/mod.rs"]
 mod jacui;
 

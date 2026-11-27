@@ -24,3 +24,16 @@ once implementation and validation are complete.
 Geometry checkpoint: GEOS was replaced with geo/rstar and floating-coordinate
 union kernels. All three captured aggregation outputs pass the original native
 comparator. Final timing and RSS qualification remains outstanding.
+
+I/O checkpoint: all-target formatting, Clippy, and tests pass without GDAL or
+GEOS. Initial single-stage BHAE products from all five stages pass the preserved
+native comparator. GeoPackage CRS, source Z/M dimensions, empty FGB files,
+null-datum coordinate identity, cache restoration, masks, and overview tests pass.
+Timing qualification is still open: the initial BHAE Rust/native elapsed ratios
+were 1.75/2.74/1.52/1.16/1.36 (ROI/aggregate/prepare/terrain/sample).
+These measurements are failures, not acceptance evidence. Memory mostly improved.
+The paired harness under tests/support/jacui records exact child peak RSS and
+compares every output before admitting timing results. Current optimizations
+remove geometry serialization, index polygon containment, reuse visited bitmaps,
+and propagate the requested COG compression level. Requalify all three networks
+and serial/multiple-worker products before completion.

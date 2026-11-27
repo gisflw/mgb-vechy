@@ -25,7 +25,7 @@ pub(crate) fn cache_allocation(
         .context("Memory budget cannot hold coordinator and one complete work item")?;
     ensure!(
         available >= CACHE_BYTES,
-        "Memory budget cannot hold coordinator, one complete work item, and 16 MiB GDAL cache"
+        "Memory budget cannot hold coordinator, one complete work item, and 16 MiB raster block cache"
     );
     Ok((budget / 4)
         .clamp(CACHE_BYTES, 8 * 1024 * MIB)
@@ -33,7 +33,7 @@ pub(crate) fn cache_allocation(
 }
 
 pub(crate) struct CacheBudget {
-    previous: i64,
+    previous: u64,
     _lock: MutexGuard<'static, ()>,
 }
 impl CacheBudget {
@@ -41,29 +41,29 @@ impl CacheBudget {
         Self::with_limit(CACHE_BYTES)
     }
     pub(crate) fn with_limit(bytes: usize) -> Result<Self> {
-        let limit = bytes.try_into().context("GDAL cache limit exceeds int64")?;
-        // Unwinding restores the GDAL limit through Drop, so a later run can recover.
+        let limit = bytes as u64;
+        // Unwinding restores the raster cache limit through Drop, so a later run can recover.
         let lock = CACHE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // GDAL's block cache is process-wide; serialize our changes and restore it on exit.
-        let previous = unsafe { gdal_sys::GDALGetCacheMax64() };
-        unsafe { gdal_sys::GDALSetCacheMax64(limit) };
+        // Terrio's block cache is process-wide; serialize our changes and restore it on exit.
+        let previous = terrio::block_cache::max_bytes();
+        terrio::block_cache::set_max_bytes(limit);
         Ok(Self {
             previous,
             _lock: lock,
         })
     }
     pub(crate) fn resize(&mut self, bytes: usize) -> Result<()> {
-        let limit = bytes.try_into().context("GDAL cache limit exceeds int64")?;
-        unsafe { gdal_sys::GDALSetCacheMax64(limit) };
+        let limit = bytes as u64;
+        terrio::block_cache::set_max_bytes(limit);
         Ok(())
     }
 }
 
 impl Drop for CacheBudget {
     fn drop(&mut self) {
-        unsafe { gdal_sys::GDALSetCacheMax64(self.previous) };
+        terrio::block_cache::set_max_bytes(self.previous);
     }
 }
 
@@ -809,11 +809,11 @@ mod tests {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                     let mut cache = CacheBudget::new()?;
                     original = cache.previous;
-                    assert_eq!(unsafe { gdal_sys::GDALGetCacheMax64() }, CACHE_BYTES as i64);
+                    assert_eq!(terrio::block_cache::max_bytes(), CACHE_BYTES as u64);
                     cache.resize(64 * MIB)?;
-                    assert_eq!(unsafe { gdal_sys::GDALGetCacheMax64() }, (64 * MIB) as i64);
+                    assert_eq!(terrio::block_cache::max_bytes(), (64 * MIB) as u64);
                     cache.resize(CACHE_BYTES)?;
-                    assert_eq!(unsafe { gdal_sys::GDALGetCacheMax64() }, CACHE_BYTES as i64);
+                    assert_eq!(terrio::block_cache::max_bytes(), CACHE_BYTES as u64);
                     cache.resize(32 * MIB)?;
                     match exit {
                         1 => anyhow::bail!("guarded failure"),
@@ -829,7 +829,7 @@ mod tests {
             let _lock = CACHE_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert_eq!(unsafe { gdal_sys::GDALGetCacheMax64() }, original);
+            assert_eq!(terrio::block_cache::max_bytes(), original);
         }
         Ok(())
     }

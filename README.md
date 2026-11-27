@@ -10,12 +10,12 @@ behavior.
 
 ## Build and check
 
-Install stable Rust and the GDAL (with ZSTD support), GEOS, and PROJ development
-libraries. On
-Debian/Ubuntu, the native packages are `build-essential`, `pkg-config`,
-`libgdal-dev`, `libgeos-dev`, and `libproj-dev`. The repository devcontainer
-provides these dependencies and Rust tooling.
+Install stable Rust. All geospatial I/O, coordinate transforms, geometry,
+and compression use Rust implementations; no GDAL, GEOS, PROJ, SQLite, or
+native codec development packages are required.
 
+Vector inputs are FlatGeobuf and GeoPackage. Raster inputs are GeoTIFF/COG.
+ESRI FileGDB is no longer supported.
 ```bash
 cargo build --locked
 cargo run -- --help

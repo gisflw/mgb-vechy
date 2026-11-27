@@ -5,16 +5,13 @@ use crate::prepro::{
     },
     model::{RoiAttributes, SourceId},
 };
-use crate::spatial::geometry::{Geometry as GeosGeometry, GeometryTypes};
-use anyhow::{Context, Result, bail, ensure};
-use gdal::{
+use crate::spatial::geometry::{Geometry as PlanarGeometry, GeometryTypes};
+use crate::spatial::{
     Dataset, DriverManager,
     spatial_ref::{AxisMappingStrategy, CoordTransform, SpatialRef},
-    vector::{
-        Feature, FieldDefn, FieldValue, Geometry, Layer, LayerAccess, LayerCaps, LayerOptions,
-        OGRFieldType,
-    },
+    vector::{Feature, FieldDefn, FieldValue, Geometry, Layer, LayerOptions, OGRFieldType},
 };
+use anyhow::{Context, Result, bail, ensure};
 use geographiclib_rs::{Geodesic, InverseGeodesic, PolygonArea, Winding};
 use std::{
     fs::{self, File},
@@ -91,79 +88,6 @@ impl Provider {
     }
 }
 
-pub(crate) fn index_unindexed_flatgeobuf(
-    path: &Path,
-    workspace: &Path,
-    output_name: &str,
-    required_fields: &[&str],
-) -> Result<PathBuf> {
-    let dataset = Dataset::open(path).with_context(|| format!("Open vector {}", path.display()))?;
-    if dataset.driver().short_name() != "FlatGeobuf" {
-        return Ok(path.to_owned());
-    }
-    ensure!(
-        dataset.layer_count() == 1,
-        "Select a layer for {}",
-        path.display()
-    );
-    let mut layer = dataset.layer(0)?;
-    if layer.has_capability(LayerCaps::OLCRandomRead) {
-        return Ok(path.to_owned());
-    }
-
-    let field_indices = required_fields
-        .iter()
-        .map(|name| field(&layer, name))
-        .collect::<Result<Vec<_>>>()?;
-    let schema = field_indices
-        .iter()
-        .map(|&index| {
-            let definition = layer
-                .defn()
-                .fields()
-                .nth(index)
-                .context("Missing required mini field")?;
-            Ok((definition.name(), definition.field_type()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let schema: Vec<_> = schema
-        .iter()
-        .map(|(name, field_type)| (name.as_str(), *field_type))
-        .collect();
-    let geometry_type = layer.defn().geometry_type();
-    let crs = layer
-        .spatial_ref()
-        .context("Vector must declare a CRS or supply a source-CRS override")?;
-    let indexed_path = workspace.join(output_name);
-
-    write_vector_stream(
-        &indexed_path,
-        &crs,
-        &schema,
-        geometry_type,
-        true,
-        |append| {
-            for feature in layer.features() {
-                let values = field_indices
-                    .iter()
-                    .map(|&index| value(&feature, index))
-                    .collect::<Result<Vec<_>>>()?;
-                let geometry = feature.geometry().context("Missing mini geometry")?.wkb()?;
-                append(values, &geometry)?;
-            }
-            Ok(())
-        },
-    )?;
-
-    let indexed = Dataset::open(&indexed_path)?;
-    let indexed_layer = indexed.layer(0)?;
-    ensure!(
-        indexed_layer.has_capability(LayerCaps::OLCRandomRead),
-        "Failed to create a spatially indexed temporary FlatGeobuf"
-    );
-    Ok(indexed_path)
-}
-
 pub(crate) fn parse_crs(text: &str) -> Result<SpatialRef> {
     let mut crs = SpatialRef::from_definition(text).context("Invalid CRS")?;
     ensure!(
@@ -215,37 +139,29 @@ pub(crate) fn id_type(layer: &Layer<'_>, index: usize) -> Result<u32> {
 pub(crate) fn source_id(value: Option<FieldValue>) -> Result<Option<SourceId>> {
     Ok(match value {
         None => None,
-        Some(FieldValue::IntegerValue(v)) => Some(SourceId::Integer(v.into())),
-        Some(FieldValue::Integer64Value(v)) => Some(SourceId::Integer(v)),
-        Some(FieldValue::RealValue(v)) => {
+        Some(FieldValue::Integer(v)) => Some(SourceId::Integer(v.into())),
+        Some(FieldValue::Integer64(v)) => Some(SourceId::Integer(v)),
+        Some(FieldValue::Real(v)) => {
             ensure!(v.is_finite(), "Source ID must be finite");
             Some(SourceId::Real(if v == 0. { 0 } else { v.to_bits() }))
         }
-        Some(FieldValue::StringValue(v)) if v.trim().is_empty() => None,
-        Some(FieldValue::StringValue(v)) => Some(SourceId::Text(v)),
+        Some(FieldValue::Text(v)) if v.trim().is_empty() => None,
+        Some(FieldValue::Text(v)) => Some(SourceId::Text(v)),
         _ => bail!("Unsupported source ID type"),
     })
 }
 
 pub(crate) fn value(feature: &Feature<'_>, index: usize) -> Result<Option<FieldValue>> {
-    // FlatGeobuf represents absent properties as unset; GDAL's typed getters turn these into zero.
-    let present =
-        unsafe { gdal_sys::OGR_F_IsFieldSetAndNotNull(feature.c_feature(), index.try_into()?) };
-    if present == 0 {
-        return Ok(None);
-    }
-    Ok(feature.field(index)?)
+    feature.field(index)
 }
 
 pub(crate) fn number(feature: &Feature<'_>, index: usize) -> Result<Option<f64>> {
     value(feature, index)?
         .map(|value| match value {
-            FieldValue::IntegerValue(value) => Ok(f64::from(value)),
-            FieldValue::Integer64Value(value) => Ok(value as f64),
-            FieldValue::RealValue(value) => Ok(value),
-            FieldValue::StringValue(value) => {
-                value.parse().context("Invalid numeric vector attribute")
-            }
+            FieldValue::Integer(value) => Ok(f64::from(value)),
+            FieldValue::Integer64(value) => Ok(value as f64),
+            FieldValue::Real(value) => Ok(value),
+            FieldValue::Text(value) => value.parse().context("Invalid numeric vector attribute"),
             _ => bail!("Invalid numeric vector attribute type"),
         })
         .transpose()
@@ -253,9 +169,9 @@ pub(crate) fn number(feature: &Feature<'_>, index: usize) -> Result<Option<f64>>
 
 pub(crate) fn integer(feature: &Feature<'_>, index: usize) -> Result<i64> {
     match value(feature, index)?.context("Null ROI integer attribute")? {
-        FieldValue::IntegerValue(value) => Ok(value.into()),
-        FieldValue::Integer64Value(value) => Ok(value),
-        FieldValue::RealValue(value)
+        FieldValue::Integer(value) => Ok(value.into()),
+        FieldValue::Integer64(value) => Ok(value),
+        FieldValue::Real(value)
             if value.is_finite()
                 && value.fract() == 0.
                 && value >= i64::MIN as f64
@@ -270,12 +186,10 @@ pub(crate) fn integer(feature: &Feature<'_>, index: usize) -> Result<i64> {
 pub(crate) fn outlet(text: &str, ty: u32) -> Result<SourceId> {
     source_id(Some(match ty {
         OGRFieldType::OFTInteger | OGRFieldType::OFTInteger64 => {
-            FieldValue::Integer64Value(text.parse().context("Invalid integer outlet ID")?)
+            FieldValue::Integer64(text.parse().context("Invalid integer outlet ID")?)
         }
-        OGRFieldType::OFTReal => {
-            FieldValue::RealValue(text.parse().context("Invalid real outlet ID")?)
-        }
-        _ => FieldValue::StringValue(text.to_owned()),
+        OGRFieldType::OFTReal => FieldValue::Real(text.parse().context("Invalid real outlet ID")?),
+        _ => FieldValue::Text(text.to_owned()),
     }))?
     .context("Outlet ID must not be empty")
 }
@@ -283,11 +197,11 @@ pub(crate) fn outlet(text: &str, ty: u32) -> Result<SourceId> {
 pub(crate) fn id_value(id: &SourceId, ty: u32) -> Result<FieldValue> {
     Ok(match id {
         SourceId::Integer(v) if ty == OGRFieldType::OFTInteger => {
-            FieldValue::IntegerValue((*v).try_into()?)
+            FieldValue::Integer((*v).try_into()?)
         }
-        SourceId::Integer(v) => FieldValue::Integer64Value(*v),
-        SourceId::Real(v) => FieldValue::RealValue(f64::from_bits(*v)),
-        SourceId::Text(v) => FieldValue::StringValue(v.clone()),
+        SourceId::Integer(v) => FieldValue::Integer64(*v),
+        SourceId::Real(v) => FieldValue::Real(f64::from_bits(*v)),
+        SourceId::Text(v) => FieldValue::Text(v.clone()),
     })
 }
 
@@ -298,10 +212,10 @@ pub(crate) fn roi_values(row: &RoiAttributes, ty: u32) -> Result<Vec<Option<Fiel
             .as_ref()
             .map(|id| id_value(id, ty))
             .transpose()?,
-        Some(FieldValue::Integer64Value(row.sub)),
-        Some(FieldValue::Integer64Value(row.strahler_order)),
+        Some(FieldValue::Integer64(row.sub)),
+        Some(FieldValue::Integer64(row.strahler_order)),
     ];
-    fields.extend(row.metrics.iter().map(|v| Some(FieldValue::RealValue(*v))));
+    fields.extend(row.metrics.iter().map(|v| Some(FieldValue::Real(*v))));
     fields.push(Some(id_value(&row.water_course, ty)?));
     Ok(fields)
 }
@@ -323,6 +237,7 @@ pub(crate) fn roi_schema(ty: u32) -> Vec<(&'static str, u32)> {
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn write_vector<B: AsRef<[u8]>>(
     path: &Path,
     crs: &SpatialRef,
@@ -348,6 +263,38 @@ pub(crate) fn write_vector_stream(
     indexed: bool,
     write_rows: impl FnOnce(&mut dyn FnMut(Vec<Option<FieldValue>>, &[u8]) -> Result<()>) -> Result<()>,
 ) -> Result<()> {
+    write_geometry_stream(path, crs, schema, geometry_type, indexed, |append| {
+        write_rows(&mut |values, bytes| append(values, Geometry::from_wkb(bytes)?))
+    })
+}
+
+pub(crate) fn write_decoded_vector(
+    path: &Path,
+    crs: &SpatialRef,
+    schema: &[(&str, u32)],
+    geometry_type: u32,
+    indexed: bool,
+    rows: impl Iterator<Item = Result<(Vec<Option<FieldValue>>, Geometry)>>,
+) -> Result<()> {
+    write_geometry_stream(path, crs, schema, geometry_type, indexed, |append| {
+        for row in rows {
+            let (values, geometry) = row?;
+            append(values, geometry)?;
+        }
+        Ok(())
+    })
+}
+
+fn write_geometry_stream(
+    path: &Path,
+    crs: &SpatialRef,
+    schema: &[(&str, u32)],
+    geometry_type: u32,
+    indexed: bool,
+    write_rows: impl FnOnce(
+        &mut dyn FnMut(Vec<Option<FieldValue>>, Geometry) -> Result<()>,
+    ) -> Result<()>,
+) -> Result<()> {
     let mut dataset = DriverManager::get_driver_by_name("FlatGeobuf")?.create_vector_only(path)?;
     let layer = dataset.create_layer(LayerOptions {
         name: path
@@ -366,7 +313,7 @@ pub(crate) fn write_vector_stream(
     for (name, ty) in schema {
         FieldDefn::new(name, *ty)?.add_to_layer(&layer)?;
     }
-    let mut append = |values: Vec<Option<FieldValue>>, bytes: &[u8]| -> Result<()> {
+    let mut append = |values: Vec<Option<FieldValue>>, geometry: Geometry| -> Result<()> {
         let mut feature = Feature::new(layer.defn())?;
         for (i, value) in values.iter().enumerate() {
             match value {
@@ -374,7 +321,7 @@ pub(crate) fn write_vector_stream(
                 None => feature.set_field_null(i)?,
             }
         }
-        feature.set_geometry(Geometry::from_wkb(bytes)?)?;
+        feature.set_geometry(geometry)?;
         feature.create(&layer)?;
         Ok(())
     };
@@ -383,8 +330,13 @@ pub(crate) fn write_vector_stream(
     Ok(())
 }
 
-pub(crate) fn validate_geometry(bytes: &[u8], polygon: bool) -> Result<GeosGeometry> {
-    let geometry = GeosGeometry::new_from_wkb(bytes)?;
+pub(crate) fn validate_geometry(bytes: &[u8], polygon: bool) -> Result<PlanarGeometry> {
+    let geometry = PlanarGeometry::new_from_wkb(bytes)?;
+    validate_planar_geometry(&geometry, polygon)?;
+    Ok(geometry)
+}
+
+pub(crate) fn validate_planar_geometry(geometry: &PlanarGeometry, polygon: bool) -> Result<()> {
     let allowed = if polygon {
         [GeometryTypes::Polygon, GeometryTypes::MultiPolygon]
     } else {
@@ -396,7 +348,7 @@ pub(crate) fn validate_geometry(bytes: &[u8], polygon: bool) -> Result<GeosGeome
             && allowed.contains(&geometry.geometry_type()?),
         "Invalid, empty, or incorrectly typed vector geometry"
     );
-    Ok(geometry)
+    Ok(())
 }
 
 pub(crate) struct GeodesicMetric {
@@ -406,14 +358,7 @@ pub(crate) struct GeodesicMetric {
 impl GeodesicMetric {
     pub fn new(source: &SpatialRef) -> Result<Self> {
         let mut geographic = source.geog_cs()?;
-        let status = unsafe {
-            gdal_sys::OSRSetAngularUnits(
-                geographic.to_c_hsrs(),
-                c"degree".as_ptr(),
-                std::f64::consts::PI / 180.,
-            )
-        };
-        ensure!(status == 0, "Cannot normalize source geographic units");
+        geographic.normalize_to_degrees()?;
         geographic.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
         let a = source.semi_major()?;
         let b = source.semi_minor()?;
@@ -427,8 +372,14 @@ impl GeodesicMetric {
         })
     }
     pub fn measure(&self, geometry: &Geometry, polygon: bool) -> Result<f64> {
-        let geographic = geometry.transform(&self.transform)?;
-        let value = self.parts(&geographic, polygon)?;
+        let transformed;
+        let geographic = if self.transform.is_identity() {
+            geometry
+        } else {
+            transformed = geometry.transform(&self.transform)?;
+            &transformed
+        };
+        let value = self.parts(geographic, polygon)?;
         let value = if polygon {
             value.abs() / 1e6
         } else {
@@ -670,11 +621,9 @@ mod tests {
     }
 
     #[test]
-    fn unindexed_flatgeobuf_mini_copy_supports_random_reads_and_preserves_rows() -> Result<()> {
+    fn unindexed_flatgeobuf_supports_random_reads_without_copying() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let source = temp.path().join("mini_segments.fgb");
-        let indexed_workspace = temp.path().join("indexed");
-        fs::create_dir(&indexed_workspace)?;
         let crs = parse_crs("EPSG:4326")?;
         let schema = [
             ("id", OGRFieldType::OFTInteger64),
@@ -691,8 +640,8 @@ mod tests {
             expected.insert(id, (downstream, wkb.clone()));
             rows.push(Ok((
                 vec![
-                    Some(FieldValue::Integer64Value(id)),
-                    downstream.map(FieldValue::Integer64Value),
+                    Some(FieldValue::Integer64(id)),
+                    downstream.map(FieldValue::Integer64),
                 ],
                 wkb,
             )));
@@ -701,7 +650,7 @@ mod tests {
             &source,
             &crs,
             &schema,
-            gdal_sys::OGRwkbGeometryType::wkbLineString,
+            crate::spatial::vector::OGRwkbGeometryType::wkbLineString,
             false,
             rows.into_iter(),
         )?;
@@ -709,20 +658,13 @@ mod tests {
         let source_is_random_readable = {
             let source_dataset = Dataset::open(&source)?;
             let source_layer = source_dataset.layer(0)?;
-            source_layer.has_capability(LayerCaps::OLCRandomRead)
+            source_layer.has_capability(crate::spatial::vector::LayerCaps::OLCRandomRead)
         };
-        assert!(!source_is_random_readable);
+        assert!(source_is_random_readable);
 
-        let indexed_path = index_unindexed_flatgeobuf(
-            &source,
-            &indexed_workspace,
-            "mini_segments.fgb",
-            &["id", "id_down"],
-        )?;
-        assert_ne!(indexed_path, source);
-        let indexed_dataset = Dataset::open(&indexed_path)?;
+        let indexed_dataset = Dataset::open(&source)?;
         let mut indexed_layer = indexed_dataset.layer(0)?;
-        assert!(indexed_layer.has_capability(LayerCaps::OLCRandomRead));
+        assert!(indexed_layer.has_capability(crate::spatial::vector::LayerCaps::OLCRandomRead));
         let id_column = field(&indexed_layer, "id")?;
         let downstream_column = field(&indexed_layer, "id_down")?;
         let mut actual = BTreeMap::new();
@@ -732,8 +674,8 @@ mod tests {
                 .context("Missing copied mini ID")?;
             let downstream = match value(&feature, downstream_column)? {
                 None => None,
-                Some(FieldValue::IntegerValue(value)) => Some(i64::from(value)),
-                Some(FieldValue::Integer64Value(value)) => Some(value),
+                Some(FieldValue::Integer(value)) => Some(i64::from(value)),
+                Some(FieldValue::Integer64(value)) => Some(value),
                 _ => anyhow::bail!("Unexpected copied downstream type"),
             };
             let wkb = feature
@@ -747,20 +689,11 @@ mod tests {
             let (actual_downstream, actual_wkb) = actual.get(&id).context("Missing copied ID")?;
             assert_eq!(*actual_downstream, expected_downstream);
             assert!(
-                GeosGeometry::new_from_wkb(&expected_wkb)?
-                    .equals(&GeosGeometry::new_from_wkb(actual_wkb)?)?
+                PlanarGeometry::new_from_wkb(&expected_wkb)?
+                    .equals(&PlanarGeometry::new_from_wkb(actual_wkb)?)?
             );
         }
 
-        assert_eq!(
-            index_unindexed_flatgeobuf(
-                &indexed_path,
-                &indexed_workspace,
-                "mini_segments_copy.fgb",
-                &["id", "id_down"],
-            )?,
-            indexed_path
-        );
         Ok(())
     }
 
@@ -827,7 +760,7 @@ mod tests {
             "1000000000000000.0"
         );
         assert_eq!(source_id(None)?, None);
-        assert_eq!(source_id(Some(FieldValue::StringValue(" ".into())))?, None);
+        assert_eq!(source_id(Some(FieldValue::Text(" ".into())))?, None);
         assert!(outlet("NaN", OGRFieldType::OFTReal).is_err());
         Ok(())
     }

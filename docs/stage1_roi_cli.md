@@ -13,7 +13,7 @@ See the [shared data contracts](shared_data_contracts.md).
 
 | Input or parameter | Meaning |
 | --- | --- |
-| Catchment polygons and network segments | GeoPackage, FlatGeobuf, or ESRI FileGDB, with a layer selected where needed. |
+| Catchment polygons and network segments | GeoPackage or FlatGeobuf, with a layer selected where needed. |
 | ID field | Source identifier shared by catchments and segments. |
 | Downstream-ID field | Segment field expressing network connections; null downstream IDs represent sinks. |
 | Strahler-order field | Segment field used to filter the source network. |

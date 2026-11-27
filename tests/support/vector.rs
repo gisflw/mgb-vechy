@@ -1,12 +1,11 @@
-use anyhow::Result;
-use gdal::{
+use crate::spatial::{
     Dataset, DriverManager,
     spatial_ref::SpatialRef,
     vector::{
-        Feature, FieldDefn, FieldValue, Geometry, LayerAccess, LayerOptions, OGRFieldType,
-        OGRwkbGeometryType,
+        Feature, FieldDefn, FieldValue, Geometry, LayerOptions, OGRFieldType, OGRwkbGeometryType,
     },
 };
+use anyhow::Result;
 use mgb::prepro::RoiSpec;
 use std::path::Path;
 
@@ -64,7 +63,7 @@ pub fn sources(
     Ok(())
 }
 pub fn integer(v: i64) -> FieldValue {
-    FieldValue::Integer64Value(v)
+    FieldValue::Integer64(v)
 }
 fn network() -> Vec<(FieldValue, Option<FieldValue>, Option<f64>)> {
     vec![
@@ -121,7 +120,7 @@ pub fn values(path: &Path) -> Result<Vec<Vec<Option<FieldValue>>>> {
         .features()
         .map(|feature| {
             (0..feature.field_count())
-                .map(|i| Ok(feature.field(i)?))
+                .map(|i| feature.field(i))
                 .collect()
         })
         .collect()

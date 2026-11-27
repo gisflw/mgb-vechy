@@ -8,11 +8,11 @@ use super::{
     model::{ATTRIBUTES, Attributes, RoiAttributes, topological_order},
 };
 use crate::spatial::geometry::Geometry;
-use anyhow::{Context, Result, bail, ensure};
-use gdal::{
+use crate::spatial::{
     spatial_ref::CoordTransform,
-    vector::{FieldValue, LayerAccess, OGRFieldType},
+    vector::{FieldValue, OGRFieldType},
 };
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -226,14 +226,14 @@ pub fn aggregate_roi_dataset_with_progress(
         &staging.path().join("mini_catchments.fgb"),
         &output_crs,
         &schema,
-        gdal::vector::OGRwkbGeometryType::wkbUnknown,
+        crate::spatial::vector::OGRwkbGeometryType::wkbUnknown,
         false,
         |write_polygons| {
             vector::write_vector_stream(
                 &staging.path().join("mini_segments.fgb"),
                 &output_crs,
                 &schema,
-                gdal::vector::OGRwkbGeometryType::wkbUnknown,
+                crate::spatial::vector::OGRwkbGeometryType::wkbUnknown,
                 false,
                 |write_lines| {
                     workers_used = aggregate_stream(
@@ -382,7 +382,7 @@ fn read_roi(path: &std::path::Path, budget: &mut VectorBudget) -> Result<Sources
         };
         let geometry = feature.geometry().context("ROI source has no geometry")?;
         // The feature owns this geometry for the lifetime of the WKB size query.
-        let geometry_bytes = unsafe { gdal_sys::OGR_G_WkbSizeEx(geometry.c_geometry()) };
+        let geometry_bytes = geometry.wkb_size();
         let fid = feature.fid().context("ROI feature has no feature ID")?;
         ensure!(
             records.insert(id, (row, fid, geometry_bytes)).is_none(),
@@ -773,7 +773,7 @@ fn group_bytes(sources: &Sources, members: &[usize]) -> Result<usize> {
 }
 
 fn bounded_union(
-    layer: &mut gdal::vector::Layer<'_>,
+    layer: &mut crate::spatial::vector::Layer<'_>,
     sources: &Sources,
     members: &[usize],
     polygon: bool,
@@ -787,20 +787,15 @@ fn bounded_union(
             .feature(sources.fids[i])
             .with_context(|| format!("ROI feature {} disappeared", sources.rows[i].id.key()))?;
         drop(_permit);
-        let raw = feature
-            .geometry()
-            .context("ROI source has no geometry")?
-            .wkb()?;
-        geometries.push(
-            vector::validate_geometry(&raw, polygon)
-                .with_context(|| format!("Source geometry {}", sources.rows[i].id.key()))?,
-        );
+        let raw = feature.geometry().context("ROI source has no geometry")?;
+        let geometry = Geometry(crate::spatial::geometry::to_geo(&raw.0));
+        vector::validate_planar_geometry(&geometry, polygon)
+            .with_context(|| format!("Source geometry {}", sources.rows[i].id.key()))?;
+        geometries.push(geometry);
     }
-    let result = Geometry::create_geometry_collection(geometries)?
-        .unary_union()?
-        .to_wkb()?
-        .to_vec();
-    vector::validate_geometry(&result, polygon).context("Union output geometry")?;
+    let geometry = Geometry::create_geometry_collection(geometries)?.unary_union()?;
+    vector::validate_planar_geometry(&geometry, polygon).context("Union output geometry")?;
+    let result = geometry.to_wkb()?;
     Ok(result)
 }
 
@@ -957,15 +952,15 @@ fn aggregate_stream(
                 let fields = row
                     .integers
                     .iter()
-                    .map(|v| Some(FieldValue::Integer64Value(*v)))
-                    .chain(row.metrics.iter().map(|v| Some(FieldValue::RealValue(*v))))
+                    .map(|v| Some(FieldValue::Integer64(*v)))
+                    .chain(row.metrics.iter().map(|v| Some(FieldValue::Real(*v))))
                     .collect();
                 write_polygons(fields, &polygon)?;
                 let fields = row
                     .integers
                     .iter()
-                    .map(|v| Some(FieldValue::Integer64Value(*v)))
-                    .chain(row.metrics.iter().map(|v| Some(FieldValue::RealValue(*v))))
+                    .map(|v| Some(FieldValue::Integer64(*v)))
+                    .chain(row.metrics.iter().map(|v| Some(FieldValue::Real(*v))))
                     .collect();
                 write_lines(fields, &line)?;
                 used = used

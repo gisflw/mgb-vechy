@@ -4,13 +4,13 @@ use super::{
     io::{self, BLOCK, vector},
     model::{Grid, SourceId, Window, topological_order},
 };
-use crate::spatial::geometry::{Geometry as GeosGeometry, STRtree};
-use anyhow::{Context, Result, bail, ensure};
-use gdal::{
-    Dataset, DriverManager, Metadata,
-    raster::{Buffer, GdalDataType, GdalType, MergeAlgorithm, RasterizeOptions, rasterize},
-    vector::{FieldValue, Geometry, LayerAccess, OGRFieldType},
+use crate::spatial::geometry::{Geometry as PlanarGeometry, STRtree};
+use crate::spatial::{
+    Dataset,
+    raster::{Buffer, GdalDataType, GdalType},
+    vector::{FieldValue, Geometry, OGRFieldType},
 };
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -90,10 +90,8 @@ struct Mini {
 fn integer(value: Option<FieldValue>) -> Result<Option<i32>> {
     match value {
         None => Ok(None),
-        Some(FieldValue::IntegerValue(v)) => Ok(Some(v)),
-        Some(FieldValue::Integer64Value(v)) => {
-            Ok(Some(v.try_into().context("Mini ID exceeds int32")?))
-        }
+        Some(FieldValue::Integer(v)) => Ok(Some(v)),
+        Some(FieldValue::Integer64(v)) => Ok(Some(v.try_into().context("Mini ID exceeds int32")?)),
         _ => bail!("Mini IDs and downstream targets must be integers"),
     }
 }
@@ -114,12 +112,12 @@ fn read_minis(
     };
     for col in std::iter::once(id_col).chain(down_col) {
         let ty = vector::id_type(&layer, col)?;
-        let subtype = unsafe {
-            gdal_sys::OGR_Fld_GetSubType(gdal_sys::OGR_FD_GetFieldDefn(
-                layer.defn().c_defn(),
-                col.try_into()?,
-            ))
-        };
+        let subtype = layer
+            .defn()
+            .fields()
+            .nth(col)
+            .context("Missing ID field")?
+            .subtype();
         ensure!(
             [OGRFieldType::OFTInteger, OGRFieldType::OFTInteger64].contains(&ty) && subtype == 0,
             "Mini IDs and downstream targets must be integer fields"
@@ -137,13 +135,9 @@ fn read_minis(
             .map(|col| integer(vector::value(&feature, col)?))
             .transpose()?
             .flatten();
-        ensure!(
-            !unsafe { gdal_sys::OGR_F_GetGeometryRef(feature.c_feature()) }.is_null(),
-            "Missing mini geometry"
-        );
         let geometry = feature.geometry().context("Missing mini geometry")?;
         ensure!(!geometry.is_empty(), "Empty mini geometry");
-        let wkb = geometry.wkb()?;
+        let geometry_bytes = geometry.wkb_size();
         *retained = retained
             .checked_add(256)
             .context("Mini metadata overflow")?;
@@ -151,7 +145,10 @@ fn read_minis(
             *retained < budget,
             "Mini metadata exceeds application memory budget"
         );
-        vector::validate_geometry(&wkb, polygon)?;
+        vector::validate_planar_geometry(
+            &PlanarGeometry(crate::spatial::geometry::to_geo(&geometry.0)),
+            polygon,
+        )?;
         let e = geometry.envelope();
         let bounds = [e.MinX, e.MinY, e.MaxX, e.MaxY];
         ensure!(
@@ -164,7 +161,7 @@ fn read_minis(
                 #[cfg(test)]
                 wkb: Vec::new(),
                 fid: feature.fid().context("Mini has no feature ID")?,
-                geometry_bytes: wkb.len(),
+                geometry_bytes,
                 bounds,
                 downstream,
             },
@@ -281,8 +278,8 @@ fn source_offset(source: &Dataset, grid: &Grid) -> Result<(usize, usize)> {
 
 struct Index {
     tree: STRtree<usize>,
-    _geometries: Vec<GeosGeometry>,
-    exact_geometries: Vec<Option<GeosGeometry>>,
+    _geometries: Vec<PlanarGeometry>,
+    exact_geometries: Vec<Option<PlanarGeometry>>,
     exact_wkb: Vec<Option<Vec<u8>>>,
     burns: Vec<Geometry>,
     ids: Vec<usize>,
@@ -343,7 +340,7 @@ impl GeometryCache {
 fn geometry_wkb(
     polygon: bool,
     fid: u64,
-    layer: &mut gdal::vector::Layer<'_>,
+    layer: &mut crate::spatial::vector::Layer<'_>,
     slots: &super::execution::IoSlots,
     cache: &Mutex<GeometryCache>,
 ) -> Result<Arc<[u8]>> {
@@ -375,7 +372,7 @@ impl Index {
         let mut burns = Vec::with_capacity(rows.len());
         for (i, row) in rows.iter().enumerate() {
             let b = row.bounds;
-            let geometry = GeosGeometry::create_rectangle(b[0], b[1], b[2], b[3])?;
+            let geometry = PlanarGeometry::create_rectangle(b[0], b[1], b[2], b[3])?;
             tree.insert(&geometry, i);
             geometries.push(geometry);
             exact_wkb.push(polygon.then(|| row.wkb.clone()));
@@ -390,7 +387,7 @@ impl Index {
             ids: (0..rows.len()).collect(),
         })
     }
-    fn hits(&self, query: &GeosGeometry) -> Vec<usize> {
+    fn hits(&self, query: &PlanarGeometry) -> Vec<usize> {
         let mut hits = Vec::new();
         self.tree.query(query, |id| hits.push(*id));
         hits.sort_unstable();
@@ -402,7 +399,7 @@ impl Index {
         let mut geometries = Vec::with_capacity(rows.len());
         for (i, row) in rows.iter().enumerate() {
             let b = row.bounds;
-            let geometry = GeosGeometry::create_rectangle(b[0], b[1], b[2], b[3])?;
+            let geometry = PlanarGeometry::create_rectangle(b[0], b[1], b[2], b[3])?;
             tree.insert(&geometry, i);
             geometries.push(geometry);
         }
@@ -416,12 +413,12 @@ impl Index {
         })
     }
 
-    fn exact_geometry(&mut self, id: usize) -> Result<&GeosGeometry> {
+    fn exact_geometry(&mut self, id: usize) -> Result<&PlanarGeometry> {
         if self.exact_geometries[id].is_none() {
             let bytes = self.exact_wkb[id]
                 .as_deref()
                 .context("Missing exact geometry for ownership collision")?;
-            self.exact_geometries[id] = Some(GeosGeometry::new_from_wkb(bytes)?);
+            self.exact_geometries[id] = Some(PlanarGeometry::new_from_wkb(bytes)?);
         }
         Ok(self.exact_geometries[id].as_ref().unwrap())
     }
@@ -451,13 +448,6 @@ fn burn<T: GdalType + Copy>(
     touched: bool,
     occupancy: bool,
 ) -> Result<Vec<T>> {
-    let mut ds = DriverManager::get_driver_by_name("MEM")?.create_with_band_type::<T, _>(
-        "",
-        grid.width,
-        grid.height,
-        1,
-    )?;
-    ds.set_geo_transform(&grid.transform)?;
     let geometries: Vec<_> = hits.iter().rev().map(|&i| index.burns[i].clone()).collect();
     let labels: Vec<_> = hits
         .iter()
@@ -470,33 +460,15 @@ fn burn<T: GdalType + Copy>(
             }
         })
         .collect();
-    if !hits.is_empty() {
-        rasterize(
-            &mut ds,
-            &[1],
-            &geometries,
-            &labels,
-            Some(RasterizeOptions {
-                all_touched: touched,
-                merge_algorithm: if occupancy {
-                    MergeAlgorithm::Add
-                } else {
-                    MergeAlgorithm::Replace
-                },
-                ..Default::default()
-            }),
-        )?;
-    }
-    Ok(ds
-        .rasterband(1)?
-        .read_as::<T>(
-            (0, 0),
-            (grid.width, grid.height),
-            (grid.width, grid.height),
-            None,
-        )?
-        .data()
-        .to_vec())
+    crate::spatial::raster::burn_geometries(
+        &geometries,
+        &labels,
+        grid.transform,
+        grid.width,
+        grid.height,
+        touched,
+        occupancy,
+    )
 }
 
 fn ownership(index: &mut Index, hits: &[usize], grid: &Grid) -> Result<Vec<i32>> {
@@ -509,7 +481,7 @@ fn ownership(index: &mut Index, hits: &[usize], grid: &Grid) -> Result<Vec<i32>>
         let row = cell / grid.width;
         let col = cell % grid.width;
         let t = grid.transform;
-        let point = GeosGeometry::new_from_wkt(&format!(
+        let point = PlanarGeometry::new_from_wkt(&format!(
             "POINT ({} {})",
             t[0] + (col as f64 + 0.5) * t[1],
             t[3] + (row as f64 + 0.5) * t[5]
@@ -898,19 +870,8 @@ pub fn prepare_dataset_with_progress(
     let manifest_inputs = super::execution::manifest_files(&input_files)?;
     let mut cache = CacheBudget::new()?;
     fs::create_dir_all(&spec.output_dir)?;
-    let indexed_minis = tempfile::tempdir_in(&spec.output_dir)?;
-    let mini_catchments_path = vector::index_unindexed_flatgeobuf(
-        &spec.mini_catchments,
-        indexed_minis.path(),
-        "mini_catchments.fgb",
-        &["id"],
-    )?;
-    let mini_segments_path = vector::index_unindexed_flatgeobuf(
-        &spec.mini_segments,
-        indexed_minis.path(),
-        "mini_segments.fgb",
-        &["id", "id_down"],
-    )?;
+    let mini_catchments_path = spec.mini_catchments.clone();
+    let mini_segments_path = spec.mini_segments.clone();
     let mut retained = CACHE_BYTES + 32 * MIB;
     let (crs, catchments) = read_minis(&mini_catchments_path, true, budget, &mut retained)?;
     let (segment_crs, segments) = read_minis(&mini_segments_path, false, budget, &mut retained)?;
@@ -950,7 +911,7 @@ pub fn prepare_dataset_with_progress(
         };
         let local = block_grid(&grid, window);
         let t = local.transform;
-        let query = GeosGeometry::create_rectangle(
+        let query = PlanarGeometry::create_rectangle(
             t[0],
             t[3] + local.height as f64 * t[5],
             t[0] + local.width as f64 * t[1],
@@ -1037,12 +998,7 @@ pub fn prepare_dataset_with_progress(
         if source.name == "dem" {
             ds.set_metadata_item("units", "m", "")?;
             ds.set_metadata_item("dem_scale", &format!("{:?}", spec.dem_scale), "")?;
-            ensure!(
-                unsafe {
-                    gdal_sys::GDALSetRasterUnitType(ds.rasterband(1)?.c_rasterband(), c"m".as_ptr())
-                } == 0,
-                "Cannot set DEM units"
-            );
+            ds.rasterband(1)?.set_unit("m")?;
         }
         outputs.push(ds);
     }
@@ -1122,7 +1078,7 @@ pub fn prepare_dataset_with_progress(
                         let result = || -> Result<Block> {
                             let local = block_grid(grid, window);
                             let t = local.transform;
-                            let query = GeosGeometry::create_rectangle(
+                            let query = PlanarGeometry::create_rectangle(
                                 t[0],
                                 t[3] + local.height as f64 * t[5],
                                 t[0] + local.width as f64 * t[1],
@@ -1377,7 +1333,7 @@ fn selected_index(
     rows: &[Mini],
     ids: &[usize],
     polygon: bool,
-    layer: &mut gdal::vector::Layer<'_>,
+    layer: &mut crate::spatial::vector::Layer<'_>,
     io_slots: &super::execution::IoSlots,
     geometry_cache: &Mutex<GeometryCache>,
 ) -> Result<Index> {
@@ -1388,7 +1344,7 @@ fn selected_index(
     for (local_id, &id) in ids.iter().enumerate() {
         let wkb = geometry_wkb(polygon, rows[id].fid, layer, io_slots, geometry_cache)?;
         let b = rows[id].bounds;
-        let geometry = GeosGeometry::create_rectangle(b[0], b[1], b[2], b[3])?;
+        let geometry = PlanarGeometry::create_rectangle(b[0], b[1], b[2], b[3])?;
         tree.insert(&geometry, local_id);
         geometries.push(geometry);
         exact_wkb.push(polygon.then(|| wkb.to_vec()));
@@ -1445,7 +1401,7 @@ mod tests {
             transform: [0., 1., 0., height as f64, 0., -1.],
             width,
             height,
-            wkt: gdal::spatial_ref::SpatialRef::from_epsg(3857)?.to_wkt()?,
+            wkt: crate::spatial::spatial_ref::SpatialRef::from_epsg(3857)?.to_wkt()?,
         })
     }
 
@@ -1586,7 +1542,7 @@ mod tests {
         }) {
             let local = block_grid(&grid, w);
             let t = local.transform;
-            let query = GeosGeometry::create_rectangle(
+            let query = PlanarGeometry::create_rectangle(
                 t[0],
                 t[3] + local.height as f64 * t[5],
                 t[0] + local.width as f64 * t[1],

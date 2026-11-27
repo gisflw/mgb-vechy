@@ -1,13 +1,7 @@
 use super::{Network, Stage};
+use crate::spatial::geometry::Geometry;
+use crate::spatial::{Dataset, Metadata, vector::FieldValue};
 use anyhow::{Context, Result, ensure};
-use gdal::{
-    Dataset, Metadata,
-    vector::{FieldValue, LayerAccess},
-};
-#[path = "../../../src/spatial/geometry.rs"]
-#[allow(dead_code)]
-mod rust_geometry;
-use rust_geometry::Geometry;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -349,23 +343,23 @@ struct VectorRow {
     geometry: Option<Vec<u8>>,
 }
 
-fn vector_rows(layer: &mut gdal::vector::Layer<'_>) -> Result<Vec<VectorRow>> {
+fn vector_rows(layer: &mut crate::spatial::vector::Layer<'_>) -> Result<Vec<VectorRow>> {
     let id = layer.defn().field_index("id")?;
     layer
         .features()
         .map(|feature| {
             let value = feature.field(id)?.context("Vector ID is null")?;
             let id = match value {
-                FieldValue::IntegerValue(v) => v.to_string(),
-                FieldValue::Integer64Value(v) => v.to_string(),
-                FieldValue::StringValue(v) => v,
+                FieldValue::Integer(v) => v.to_string(),
+                FieldValue::Integer64(v) => v.to_string(),
+                FieldValue::Text(v) => v,
                 _ => anyhow::bail!("Unexpected vector ID type"),
             };
             Ok(VectorRow {
                 id,
                 fields: (0..feature.field_count())
                     .map(|i| feature.field(i))
-                    .collect::<gdal::errors::Result<_>>()?,
+                    .collect::<anyhow::Result<_>>()?,
                 geometry: feature.geometry().map(|g| g.wkb()).transpose()?,
             })
         })
@@ -374,10 +368,8 @@ fn vector_rows(layer: &mut gdal::vector::Layer<'_>) -> Result<Vec<VectorRow>> {
 
 fn field_equal(a: &Option<FieldValue>, b: &Option<FieldValue>) -> bool {
     match (a, b) {
-        (Some(FieldValue::RealValue(a)), Some(FieldValue::RealValue(b))) => {
-            close(*a, *b, 1e-10, 1e-10)
-        }
-        (Some(FieldValue::RealListValue(a)), Some(FieldValue::RealListValue(b))) => {
+        (Some(FieldValue::Real(a)), Some(FieldValue::Real(b))) => close(*a, *b, 1e-10, 1e-10),
+        (Some(FieldValue::RealList(a)), Some(FieldValue::RealList(b))) => {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| close(*a, *b, 1e-10, 1e-10))
         }
         _ => a == b,
@@ -409,18 +401,12 @@ fn compare_vector_impl(actual: &Path, reference: &Path, legacy_sub: bool) -> Res
         a.spatial_ref() == b.spatial_ref() && a.spatial_ref().is_some(),
         "Vector CRS differs or is missing"
     );
-    let schema = |layer: &gdal::vector::Layer<'_>| {
+    let schema = |layer: &crate::spatial::vector::Layer<'_>| {
         layer
             .defn()
             .fields()
-            .enumerate()
-            .map(|(index, f)| {
-                // SAFETY: the index comes from this live layer's field iterator;
-                // both borrowed definitions remain valid during these calls.
-                let subtype = unsafe {
-                    let field = gdal_sys::OGR_FD_GetFieldDefn(layer.defn().c_defn(), index as i32);
-                    gdal_sys::OGR_Fld_GetSubType(field)
-                };
+            .map(|f| {
+                let subtype = f.subtype();
                 (
                     f.name(),
                     f.field_type(),
@@ -436,16 +422,18 @@ fn compare_vector_impl(actual: &Path, reference: &Path, legacy_sub: bool) -> Res
     let mut reference_schema = schema(&b);
     let sub = reference_schema.iter().position(|field| field.0 == "sub");
     let adapt_sub = legacy_sub
-        && sub.is_some_and(|i| reference_schema[i].1 == gdal::vector::OGRFieldType::OFTReal);
+        && sub.is_some_and(|i| {
+            reference_schema[i].1 == crate::spatial::vector::OGRFieldType::OFTReal
+        });
     if adapt_sub {
         let i = sub.unwrap();
         ensure!(
             actual_schema
                 .get(i)
-                .is_some_and(|field| field.1 == gdal::vector::OGRFieldType::OFTInteger64),
+                .is_some_and(|field| field.1 == crate::spatial::vector::OGRFieldType::OFTInteger64),
             "Candidate sub must be int64"
         );
-        reference_schema[i].1 = gdal::vector::OGRFieldType::OFTInteger64;
+        reference_schema[i].1 = crate::spatial::vector::OGRFieldType::OFTInteger64;
     }
     ensure!(
         actual_schema == reference_schema,
@@ -453,7 +441,7 @@ fn compare_vector_impl(actual: &Path, reference: &Path, legacy_sub: bool) -> Res
         schema(&a),
         schema(&b)
     );
-    let geometry_schema = |layer: &gdal::vector::Layer<'_>| {
+    let geometry_schema = |layer: &crate::spatial::vector::Layer<'_>| {
         layer
             .defn()
             .geom_fields()
@@ -471,7 +459,7 @@ fn compare_vector_impl(actual: &Path, reference: &Path, legacy_sub: bool) -> Res
     if adapt_sub {
         let i = sub.unwrap();
         for row in &mut b {
-            let Some(FieldValue::RealValue(value)) = row.fields[i] else {
+            let Some(FieldValue::Real(value)) = row.fields[i] else {
                 anyhow::bail!("Null legacy sub");
             };
             ensure!(
@@ -481,7 +469,7 @@ fn compare_vector_impl(actual: &Path, reference: &Path, legacy_sub: bool) -> Res
                     && value < -(i64::MIN as f64),
                 "Non-integral legacy sub"
             );
-            row.fields[i] = Some(FieldValue::Integer64Value(value as i64));
+            row.fields[i] = Some(FieldValue::Integer64(value as i64));
         }
     }
     ensure!(a.len() == b.len(), "Vector row counts differ");

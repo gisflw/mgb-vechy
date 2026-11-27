@@ -5,12 +5,12 @@ use super::{
     model::{ATTRIBUTES, Attributes, Grid, Window},
 };
 use crate::spatial::geometry::{Geometry, GeometryTypes};
-use anyhow::{Context, Result, bail, ensure};
-use gdal::{
-    Dataset, Metadata,
+use crate::spatial::{
+    Dataset,
     spatial_ref::{AxisMappingStrategy, CoordTransform, SpatialRef},
-    vector::{LayerAccess, OGRFieldType},
+    vector::OGRFieldType,
 };
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -106,7 +106,7 @@ pub(crate) struct MiniResult {
 /// Replacements require `overwrite`. A completed scan missing
 /// required statistics publishes only nodata reports and returns an error.
 /// The application budget is conservative, not a hard RSS limit. During the
-/// run GDAL's process-wide block-cache limit is capped and restored on exit.
+/// run the process-wide raster block-cache limit is capped and restored on exit.
 pub fn sample_minibasins(spec: &SamplingSpec) -> Result<SamplingReport> {
     sample_minibasins_with_progress(spec, &|_| {})
 }
@@ -338,7 +338,7 @@ fn sample_minis_bounded(
     for mini in minis {
         ensure_sample_fits(mini, available, worker_bytes)?;
     }
-    // Reuse terrain's tile order so nearby minis share decoded GDAL blocks.
+    // Reuse terrain's tile order so nearby minis share decoded raster blocks.
     let mut order: Vec<_> = (0..minis.len()).collect();
     order.sort_unstable_by_key(|&i| {
         (
@@ -927,13 +927,13 @@ fn open_rasters_threaded(spec: &SamplingSpec, threads: usize) -> Result<Vec<Data
     spec.rasters()
         .into_iter()
         .map(|path| {
-            Ok(Dataset::open_ex(
+            Dataset::open_ex(
                 path,
-                gdal::DatasetOptions {
+                crate::spatial::DatasetOptions {
                     open_options: Some(&[option.as_str()]),
                     ..Default::default()
                 },
-            )?)
+            )
         })
         .collect()
 }

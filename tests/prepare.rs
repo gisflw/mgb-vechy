@@ -1,12 +1,13 @@
-use anyhow::Result;
-use gdal::{
-    Dataset, DriverManager, Metadata,
+#[path = "../src/spatial/mod.rs"]
+mod spatial;
+
+use crate::spatial::{
+    Dataset, DriverManager,
     raster::{Buffer, GdalType},
     spatial_ref::SpatialRef,
-    vector::{
-        Feature, FieldDefn, Geometry, LayerAccess, LayerOptions, OGRFieldType, OGRwkbGeometryType,
-    },
+    vector::{Feature, FieldDefn, Geometry, LayerOptions, OGRFieldType, OGRwkbGeometryType},
 };
+use anyhow::Result;
 use mgb::prepro::{
     D8Encoding, DirectionSource, NamedRaster, PreparationSpec, RasterKind, TerrainSpec,
     create_terrain_dataset, prepare_dataset,
@@ -234,8 +235,8 @@ fn wide_scaling_nodata_metadata_and_nonfinite_continuous_values() -> Result<()> 
     {
         let mut ds = Dataset::open_ex(
             &spec.dem,
-            gdal::DatasetOptions {
-                open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE,
+            crate::spatial::DatasetOptions {
+                open_flags: crate::spatial::GdalOpenFlags::GDAL_OF_UPDATE,
                 ..Default::default()
             },
         )?;
@@ -517,8 +518,8 @@ fn invalid_source_grids_and_insufficient_coverage() -> Result<()> {
         {
             let mut ds = Dataset::open_ex(
                 &path,
-                gdal::DatasetOptions {
-                    open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE,
+                crate::spatial::DatasetOptions {
+                    open_flags: crate::spatial::GdalOpenFlags::GDAL_OF_UPDATE,
                     ..Default::default()
                 },
             )?;
@@ -538,8 +539,8 @@ fn invalid_source_grids_and_insufficient_coverage() -> Result<()> {
         {
             let mut ds = Dataset::open_ex(
                 &spec.dem,
-                gdal::DatasetOptions {
-                    open_flags: gdal::GdalOpenFlags::GDAL_OF_UPDATE,
+                crate::spatial::DatasetOptions {
+                    open_flags: crate::spatial::GdalOpenFlags::GDAL_OF_UPDATE,
                     ..Default::default()
                 },
             )?;

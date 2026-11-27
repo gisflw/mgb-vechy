@@ -14,7 +14,7 @@ language-specific interfaces are not part of this reference.
 Stages consume explicit paths to the data they need. Audit manifests record
 provenance; they are not required to discover downstream inputs.
 
-ROI selection accepts GeoPackage, FlatGeobuf, and ESRI FileGDB sources, with
+ROI selection accepts GeoPackage and FlatGeobuf sources, with
 layer selection for containers. Source-CRS overrides can supply or replace
 metadata. Its explicit target CRS becomes the vector workflow CRS; both
 geographic and projected CRSs are supported.
@@ -40,7 +40,7 @@ unindexed, preserving the specified processing order.
 
 ## Canonical raster grid
 
-Preparation retains the DEM resolution and pixel orientation, clipping to the
+Raster inputs are GeoTIFF or COG. Preparation retains the DEM resolution and pixel orientation, clipping to the
 combined mini polygon/segment domain plus a one-cell halo. Source rasters must
 already be aligned and cover this extent; preparation does not implicitly
 reproject or resample them. Raster stages require north-up, unrotated grids.
@@ -102,8 +102,7 @@ directories. Multiple stages may use the same output folder.
 Each manifest contains `step`, `inputs`, `outputs`, `parameters`, and `runtime`
 in that order. Input and output records contain an absolute `path` and a
 lowercase SHA-256 checksum; the manifest does not checksum itself. Preparation
-stores named rasters under a nested `rasters` object. FileGeodatabase directory
-inputs use a deterministic digest of sorted relative filenames and file hashes.
+stores named rasters under a nested `rasters` object.
 
 `parameters` contains stage settings, with required settings before optional
 settings and execution limits last. File paths and overwrite controls are not

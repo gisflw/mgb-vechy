@@ -1,11 +1,11 @@
 //! Shared raster windows, geometry-independent CRS transforms, and cell areas.
 use super::super::model::{Grid, Window};
-use anyhow::{Context, Result, bail, ensure};
-use gdal::{
-    Dataset, DriverManager, Metadata,
+use crate::spatial::{
+    Dataset, DriverManager,
     raster::{Buffer, GdalType, RasterCreationOptions},
     spatial_ref::{AxisMappingStrategy, CoordTransform, SpatialRef},
 };
+use anyhow::{Context, Result, bail, ensure};
 use geographiclib_rs::{Geodesic, PolygonArea, Winding};
 use std::path::Path;
 pub(crate) const BLOCK: usize = 512;
@@ -66,17 +66,7 @@ impl CellAreas {
         let source = spatial_ref(&grid.wkt)?;
         let mut target = source.geog_cs()?;
         // Geodesic polygon coordinates must be degrees, even for source CRSs in grads.
-        let status = unsafe {
-            gdal_sys::OSRSetAngularUnits(
-                target.to_c_hsrs(),
-                c"degree".as_ptr(),
-                std::f64::consts::PI / 180.,
-            )
-        };
-        ensure!(
-            status == 0,
-            "Cannot normalize source geographic CRS to degrees"
-        );
+        target.normalize_to_degrees()?;
         target.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
         let a = source.semi_major()?;
         let b = source.semi_minor()?;

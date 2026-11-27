@@ -1,12 +1,13 @@
-use anyhow::Result;
-use gdal::{
-    DriverManager, Metadata,
+#[path = "../src/spatial/mod.rs"]
+mod spatial;
+
+use crate::spatial::{
+    DriverManager,
     raster::{Buffer, GdalType, RasterCreationOptions},
     spatial_ref::SpatialRef,
-    vector::{
-        Feature, FieldDefn, Geometry, LayerAccess, LayerOptions, OGRFieldType, OGRwkbGeometryType,
-    },
+    vector::{Feature, FieldDefn, Geometry, LayerOptions, OGRFieldType, OGRwkbGeometryType},
 };
+use anyhow::Result;
 use mgb::prepro::{SamplingSpec, sample_minibasins};
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
@@ -113,11 +114,7 @@ impl Fixture {
         }
         let mut band = ds.rasterband(1)?;
         if units || path == self.spec.ltnd {
-            let unit = std::ffi::CString::new(unit)?;
-            assert_eq!(
-                unsafe { gdal_sys::GDALSetRasterUnitType(band.c_rasterband(), unit.as_ptr()) },
-                0
-            );
+            band.set_unit(unit)?;
         }
         band.write((0, 0), (4, 2), &mut Buffer::new((4, 2), data.to_vec()))?;
         band.create_mask_band(true)?;

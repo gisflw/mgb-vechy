@@ -112,7 +112,7 @@ per-mini results use the coordinator reserve and are written in mini-ID order
 to the staged CSV; raster cells are never accumulated across minis.
 A mini that cannot fit the budget fails with its estimated requirement.
 At least 48 MiB is needed for the GIS cache and one sampling worker, plus
-coordinator metadata. The configured GDAL block cache uses one quarter of the
+coordinator metadata. The configured raster block cache uses one quarter of the
 budget, with a 16 MiB minimum and 8 GiB maximum, and its previous limit is
 restored afterward. Library calls serialize while configuring this process-wide
 cache.

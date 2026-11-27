@@ -7,8 +7,8 @@ use super::{
     },
     model::{RoiAttributes, SourceId, topological_order},
 };
+use crate::spatial::spatial_ref::CoordTransform;
 use anyhow::{Context, Result, ensure};
-use gdal::{spatial_ref::CoordTransform, vector::LayerAccess};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -116,10 +116,7 @@ pub fn define_roi_dataset_with_progress(
     let down_field = vector::field(&layer, &spec.id_down_col)?;
     let order_field = vector::field(&layer, &spec.strahler_order_col)?;
     let ty = vector::id_type(&layer, id_field)?;
-    // OGR can avoid decoding geometry during the topology scan.
-    let mut ignored = [c"OGR_GEOMETRY".as_ptr(), std::ptr::null()];
-    let status = unsafe { gdal_sys::OGR_L_SetIgnoredFields(layer.c_layer(), ignored.as_mut_ptr()) };
-    ensure!(status == 0, "Cannot select topology fields");
+    layer.set_ignored_geometry(true);
     let _output = super::execution::OutputDirectory::new(&spec.output_dir)?;
     let mut raw = Vec::new();
     let mut lookup = HashMap::new();
@@ -144,9 +141,7 @@ pub fn define_roi_dataset_with_progress(
             order,
         });
     }
-    // Restore the layer before reading selected geometries.
-    let status = unsafe { gdal_sys::OGR_L_SetIgnoredFields(layer.c_layer(), std::ptr::null_mut()) };
-    ensure!(status == 0, "Cannot restore geometry fields");
+    layer.set_ignored_geometry(false);
     ensure!(
         !raw.is_empty(),
         "No segments remain after Strahler filtering"
@@ -303,15 +298,16 @@ pub fn define_roi_dataset_with_progress(
                     .feature(fid)
                     .with_context(|| format!("Selected feature {} disappeared", ids[i].key()))?;
                 drop(_permit);
-                let bytes = feature
+                let geometry = feature
                     .geometry()
-                    .context("Selected source has no geometry")?
-                    .wkb()?;
-                vector::validate_geometry(&bytes, polygon)
+                    .context("Selected source has no geometry")?;
+                let planar = crate::spatial::geometry::Geometry(crate::spatial::geometry::to_geo(
+                    &geometry.0,
+                ));
+                vector::validate_planar_geometry(&planar, polygon)
                     .with_context(|| format!("Invalid selected geometry at {}", ids[i].key()))?;
-                let geometry = gdal::vector::Geometry::from_wkb(&bytes)?;
                 let k = usize::from(polygon);
-                let metric = metrics[k].measure(&geometry, polygon)?;
+                let metric = metrics[k].measure(geometry, polygon)?;
                 output_rows
                     .lock()
                     .map_err(|_| anyhow::anyhow!("ROI row lock poisoned"))?[i]
@@ -360,8 +356,8 @@ pub fn define_roi_dataset_with_progress(
     spec.output_dir = fs::canonicalize(&spec.output_dir)?;
     let staging = tempfile::tempdir_in(&spec.output_dir)?;
     // Integer source IDs normalize to int64, matching the frozen ROI schema.
-    let output_ty = if ty == gdal::vector::OGRFieldType::OFTInteger {
-        gdal::vector::OGRFieldType::OFTInteger64
+    let output_ty = if ty == crate::spatial::vector::OGRFieldType::OFTInteger {
+        crate::spatial::vector::OGRFieldType::OFTInteger64
     } else {
         ty
     };
@@ -383,7 +379,7 @@ pub fn define_roi_dataset_with_progress(
         let layer = provider.layer()?;
         let source = spatial_ref(&provider.crs)?;
         let transform = CoordTransform::new(&source, &target)?;
-        vector::write_vector(
+        vector::write_decoded_vector(
             &staging.path().join(name),
             &target,
             &schema,
@@ -395,13 +391,11 @@ pub fn define_roi_dataset_with_progress(
                     .feature(geometry_ids.fids[i])
                     .with_context(|| format!("Selected feature {} disappeared", row.id.key()))?;
                 drop(_permit);
-                let bytes = feature
+                let transformed = feature
                     .geometry()
                     .context("Selected source has no geometry")?
-                    .wkb()?;
-                let transformed =
-                    gdal::vector::Geometry::from_wkb(&bytes)?.transform(&transform)?;
-                Ok((vector::roi_values(row, output_ty)?, transformed.wkb()?))
+                    .transform(&transform)?;
+                Ok((vector::roi_values(row, output_ty)?, transformed))
             }),
         )?;
     }
@@ -463,7 +457,7 @@ fn selected_geometry(
             .geometry()
             .context("Selected source has no geometry")?;
         // The feature owns this geometry for the lifetime of the WKB size query.
-        let bytes = unsafe { gdal_sys::OGR_G_WkbSizeEx(geometry.c_geometry()) };
+        let bytes = geometry.wkb_size();
         result.fids[*i] = feature.fid().context("Selected source has no feature ID")?;
         result.bytes[*i] = bytes;
     }

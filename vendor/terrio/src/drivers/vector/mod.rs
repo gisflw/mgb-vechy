@@ -1,0 +1,550 @@
+//! The vector drivers terrio supplies itself, where the format libraries are wrong or missing, and
+//! fixes applied to what the format libraries read.
+
+const INVALID_DOCUMENT: &str = "invalid document:";
+
+/// A recognized filename whose content is not a document of that format.
+pub(crate) fn document_error(format: &str, detail: impl std::fmt::Display) -> crate::Error {
+    crate::Error::InvalidData(format!("{format}: {INVALID_DOCUMENT} {detail}"))
+}
+
+/// A rectangle `(min_x, min_y, max_x, max_y)` by its corners' extent: an inverted one (its corners
+/// swapped, such as `(10, 10, 0, 0)`) as the rectangle it spans, as `SpatialFilter` takes it. A NaN
+/// corner gives the empty rectangle `(+inf, +inf, -inf, -inf)`, which every reader's test
+/// excludes, whether it compares for overlap (`min <= x1`) or for separation (`min > x1`).
+#[cfg_attr(not(any(feature = "parquet", feature = "flatgeobuf", feature = "sqlite")), allow(dead_code))]
+pub(crate) fn corners_extent((x0, y0, x1, y1): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    if [x0, y0, x1, y1].iter().any(|v| v.is_nan()) {
+        return (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    }
+    (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+}
+
+#[cfg(test)]
+mod corners_extent_tests {
+    #[test]
+    fn corners_extent_orders_corners_and_makes_nan_empty() {
+        assert_eq!(super::corners_extent((10.0, 10.0, 0.0, 0.0)), (0.0, 0.0, 10.0, 10.0));
+        assert_eq!(super::corners_extent((0.0, 10.0, 10.0, 0.0)), (0.0, 0.0, 10.0, 10.0));
+        assert_eq!(super::corners_extent((1.0, 2.0, 3.0, 4.0)), (1.0, 2.0, 3.0, 4.0));
+        let empty = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        assert_eq!(super::corners_extent((f64::NAN, 0.0, 10.0, 10.0)), empty);
+    }
+}
+
+/// These format refusals must not be retried as empty datasets by optional readers.
+#[cfg(any(test, feature = "gdal"))]
+pub(crate) fn is_document_error(error: &crate::Error) -> bool {
+    matches!(error, crate::Error::InvalidData(message) if ["KML", "GPX", "OSM", "OSM XML", "OSM PBF", "GeoJSONSeq"]
+        .iter().any(|format| message.contains(&format!("{format}: {INVALID_DOCUMENT} "))))
+}
+
+#[cfg(feature = "cad")]
+pub(crate) mod cad;
+mod city;
+mod city_write;
+pub mod citygml;
+pub(crate) mod citygml_write;
+pub mod cityjson;
+pub(crate) mod cityjson_write;
+pub mod csv;
+pub(crate) mod datetime;
+pub mod esrijson;
+pub mod esripbf;
+pub(crate) mod featureservice;
+#[cfg(feature = "flatgeobuf")]
+pub mod flatgeobuf;
+pub mod geojson;
+pub(crate) mod geojson_lists;
+#[cfg(feature = "sqlite")]
+pub mod geopackage;
+#[cfg(feature = "parquet")]
+pub mod geoparquet;
+#[cfg(feature = "parquet")]
+pub(crate) mod geoparquet_arrow;
+#[cfg(feature = "parquet")]
+mod geoparquet_zstd;
+pub mod gml;
+#[cfg(feature = "sqlite")]
+pub(crate) mod gpkg_edit;
+#[cfg(feature = "sqlite")]
+pub(crate) mod gpkg_inplace;
+#[cfg(feature = "sqlite")]
+pub(crate) mod gpkg_read;
+#[cfg(feature = "sqlite")]
+pub(crate) mod gpkg_update;
+pub mod gpx;
+pub mod hecras_options;
+pub mod kml;
+pub mod kml_style;
+pub mod mapinfo;
+pub mod oapif;
+#[cfg(feature = "osm")]
+pub mod osm;
+pub(crate) mod profile;
+pub(crate) mod projjson;
+pub mod shapefile;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
+mod stored_crs;
+pub mod tab;
+pub mod topojson;
+pub mod wfs;
+pub(crate) mod wkb;
+pub mod wkt;
+#[cfg(feature = "xlsx")]
+pub mod xlsx;
+pub mod xlsx_options;
+#[cfg(feature = "xlsx")]
+pub mod xlsx_workbook;
+pub mod xml;
+
+use crate::Result;
+use crate::dataset::{VectorOpenOptions, VectorWriteOptions};
+use crate::formats::VectorDriver;
+use wbvector::{GeometryType, Layer};
+
+/// Gives declared columns distinct names without taking another original column's name.
+/// Case remains significant; blank names use the `field_N` convention.
+pub(crate) fn unique_column_names(header: Vec<String>) -> Vec<String> {
+    use std::collections::HashSet;
+    let reserved: HashSet<&str> = header.iter().filter(|name| !name.is_empty()).map(String::as_str).collect();
+    let mut emitted = HashSet::new();
+    header
+        .iter()
+        .enumerate()
+        .map(|(index, original)| {
+            let base = if original.is_empty() { format!("field_{}", index + 1) } else { original.clone() };
+            let name = if !emitted.contains(&base) && (!original.is_empty() || !reserved.contains(base.as_str())) {
+                base
+            } else {
+                (2usize..)
+                    .map(|suffix| format!("{base}_{suffix}"))
+                    .find(|name| !emitted.contains(name) && !reserved.contains(name.as_str()))
+                    .expect("column names cannot exhaust every suffix")
+            };
+            emitted.insert(name.clone());
+            name
+        })
+        .collect()
+}
+
+/// Preserves declared field order and metadata while making every name distinct.
+pub(crate) fn unique_field_defs(fields: Vec<wbvector::FieldDef>) -> impl Iterator<Item = wbvector::FieldDef> {
+    let names = unique_column_names(fields.iter().map(|field| field.name.clone()).collect());
+    fields.into_iter().zip(names).map(|(mut field, name)| {
+        field.name = name;
+        field
+    })
+}
+
+/// A layer in WGS 84, reprojected when its CRS is another one.
+pub(crate) fn in_wgs84(layer: &Layer) -> Result<std::borrow::Cow<'_, Layer>> {
+    let srs = crate::crs::SpatialRef::from_layer(layer);
+    if srs.is_unknown() || srs.epsg == Some(4326) {
+        return Ok(std::borrow::Cow::Borrowed(layer));
+    }
+    Ok(std::borrow::Cow::Owned(crate::vector::reproject_layer(layer, &crate::crs::SpatialRef::from_epsg(4326)?)?))
+}
+
+/// A temporary file to write and read back (in memory in WebAssembly).
+pub(crate) trait Spill: std::io::Read + std::io::Write + std::io::Seek + Send {}
+impl<T: std::io::Read + std::io::Write + std::io::Seek + Send> Spill for T {}
+
+/// A new, empty [`Spill`], deleted when dropped.
+pub(crate) fn spill() -> Result<Box<dyn Spill>> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        Ok(Box::new(tempfile::tempfile()?))
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        Ok(Box::new(std::io::Cursor::new(Vec::new())))
+    }
+}
+
+/// Reads a dataset with terrio's own driver for the format. `None` when the format library reads it.
+pub(crate) fn read(path: &str, driver: VectorDriver, options: &VectorOpenOptions) -> Result<Option<Vec<Layer>>> {
+    driver.ensure_built()?;
+    Ok(Some(match driver {
+        #[cfg(feature = "flatgeobuf")]
+        VectorDriver::FlatGeobuf => match options.spatial_filter {
+            // With a filter, only the index nodes on the way and the features found are read.
+            Some(rect) => {
+                let mut f = std::io::BufReader::new(std::fs::File::open(path)?);
+                let len = std::fs::metadata(path)?.len();
+                vec![flatgeobuf::read_filtered(&mut f, len, Some(rect), &|_| Ok(()))?.1]
+            }
+            None => vec![flatgeobuf::read(path)?],
+        },
+        #[cfg(feature = "cad")]
+        VectorDriver::DXF | VectorDriver::DWG => vec![cad::parse(std::fs::read(path)?, driver, options)?],
+        VectorDriver::GeoJSON => vec![geojson::read(path)?],
+        VectorDriver::CityJSON => cityjson::parse(&std::fs::read(path)?)?,
+        VectorDriver::CityGML => citygml::parse(&citygml::read_path_bytes(path, false)?)?,
+        VectorDriver::ESRIJSON => vec![esrijson::read(path)?],
+        VectorDriver::ESRIPBF => vec![esripbf::read(path)?],
+        VectorDriver::OAPIF => {
+            return Err(crate::Error::InvalidArgument("OAPIF metadata describes a service; open its endpoint with OAPIF:".into()));
+        }
+        VectorDriver::WFS => {
+            return Err(crate::Error::InvalidArgument("WFS access requires a service URL, not a local feature file".into()));
+        }
+        VectorDriver::GeoJSONSeq => {
+            let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+            vec![geojson::parse_seq(&std::fs::read(path)?, stem)?]
+        }
+        VectorDriver::CSV => vec![csv::read(path, &options.csv)?],
+        #[cfg(feature = "xlsx")]
+        VectorDriver::XLSX => xlsx::read(path, &options.layers, &options.xlsx)?,
+        #[cfg(feature = "parquet")]
+        VectorDriver::Parquet => vec![geoparquet::read_filtered(path, options.spatial_filter)?],
+        VectorDriver::Shapefile if options.has_range() => {
+            vec![shapefile::read_range(path, options.skip_features, options.max_features, &options.shapefile)?]
+        }
+        VectorDriver::Shapefile => vec![shapefile::read(path, &options.shapefile)?],
+        VectorDriver::GML => gml::read(path)?,
+        VectorDriver::GPX => gpx::read(path)?,
+        VectorDriver::KML => kml::read(path)?,
+        VectorDriver::KMZ => kml::read_kmz(path)?,
+        VectorDriver::TopoJSON => topojson::read(path)?,
+        VectorDriver::MapInfo if crate::formats::extension(path).as_deref() == Some("tab") => vec![tab::read(path)?],
+        VectorDriver::MapInfo => vec![mapinfo::read(path)?],
+        #[cfg(feature = "osm")]
+        VectorDriver::OSM => osm::read(path)?,
+        #[cfg(feature = "hecras")]
+        VectorDriver::HECRAS => crate::drivers::hecras::driver::read(path, options)?,
+        _ => return Ok(None),
+    }))
+}
+
+/// Writes layers with terrio's own driver for the format. `false` when the format library writes it.
+pub(crate) fn write(layer: &Layer, path: &str, driver: VectorDriver, options: &VectorWriteOptions) -> Result<bool> {
+    driver.ensure_built()?;
+    match driver {
+        #[cfg(feature = "flatgeobuf")]
+        VectorDriver::FlatGeobuf => flatgeobuf::write(layer, path)?,
+        #[cfg(feature = "cad")]
+        VectorDriver::DXF | VectorDriver::DWG => std::fs::write(path, cad::to_bytes(std::slice::from_ref(layer), driver)?)?,
+        VectorDriver::GeoJSON => geojson::write(layer, path, &options.geojson)?,
+        VectorDriver::GeoJSONSeq => std::fs::write(path, geojson::to_seq_string(layer, &options.geojson)?)?,
+        VectorDriver::CSV => csv::write(layer, path, &options.csv)?,
+        #[cfg(feature = "parquet")]
+        VectorDriver::Parquet => geoparquet::write(layer, path)?,
+        VectorDriver::Shapefile => shapefile::write(layer, path)?,
+        VectorDriver::GML => gml::write(layer, path)?,
+        VectorDriver::GPX => gpx::write(layer, path)?,
+        VectorDriver::KML => kml::write_styled(std::slice::from_ref(layer), &options.style_table, path)?,
+        VectorDriver::KMZ => kml::write_kmz_styled(std::slice::from_ref(layer), &options.style_table, path, &options.kmz)?,
+        VectorDriver::TopoJSON => topojson::write(layer, path)?,
+        VectorDriver::MapInfo if crate::formats::extension(path).as_deref() == Some("tab") => tab::write(layer, path)?,
+        VectorDriver::MapInfo => mapinfo::write(layer, path)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// The layers of a KML or KMZ dataset in memory with its style table.
+pub(crate) fn read_kml_bytes(bytes: Vec<u8>, name: &str, driver: VectorDriver) -> Result<kml::Styled> {
+    let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+    if driver == VectorDriver::KMZ { kml::parse_kmz_styled(bytes, stem) } else { kml::parse_styled(&xml::decode(&bytes), stem) }
+}
+
+/// Reads a dataset held in memory with terrio's own driver for the format. `name` is the file
+/// name the bytes came from (its stem names single layers). `None` for formats terrio cannot read
+/// from memory itself. Formats made of several files are read from their main file alone (a
+/// shapefile without attributes or CRS): see [`read_parts`].
+pub(crate) fn read_bytes(bytes: Vec<u8>, name: &str, driver: VectorDriver, options: &VectorOpenOptions) -> Result<Option<Vec<Layer>>> {
+    options.oapif.validate_source(name)?;
+    crate::formats::check_driver_allowed(driver.name(), name, crate::formats::Kind::Vector)?;
+    driver.ensure_built()?;
+    if matches!(driver, VectorDriver::Shapefile | VectorDriver::MapInfo) {
+        return read_parts(&bytes, name, driver, &|_: &str| None, options).map(Some);
+    }
+    let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+    Ok(Some(match driver {
+        #[cfg(feature = "flatgeobuf")]
+        VectorDriver::FlatGeobuf => vec![flatgeobuf::parse(&bytes)?],
+        #[cfg(feature = "cad")]
+        VectorDriver::DXF | VectorDriver::DWG => vec![cad::parse(bytes, driver, options)?],
+        VectorDriver::GeoJSON => vec![geojson::parse(&bytes, stem)?],
+        VectorDriver::CityJSON => cityjson::parse(&bytes)?,
+        VectorDriver::CityGML => citygml::parse(&bytes)?,
+        VectorDriver::ESRIJSON => vec![esrijson::parse(&bytes, stem)?],
+        VectorDriver::ESRIPBF => vec![esripbf::page(&bytes, stem, name)?.layer],
+        VectorDriver::WFS => {
+            return Err(crate::Error::InvalidArgument("WFS capabilities describe a service; open its endpoint with WFS:".into()));
+        }
+        VectorDriver::GeoJSONSeq => vec![geojson::parse_seq(&bytes, stem)?],
+        VectorDriver::CSV => {
+            let tsv = crate::formats::extension(name).as_deref() == Some("tsv");
+            let options = csv::CsvOptions { separator: options.csv.separator.or(tsv.then_some(b'\t')), ..options.csv.clone() };
+            vec![csv::parse(&xml::decode(&bytes), stem, &options)?]
+        }
+        #[cfg(feature = "xlsx")]
+        VectorDriver::XLSX => xlsx::parse_named(bytes, &options.layers, &options.xlsx, Some(name))?,
+        #[cfg(feature = "parquet")]
+        VectorDriver::Parquet => vec![geoparquet::parse(bytes, stem)?],
+        VectorDriver::GML => gml::parse(&xml::parse(&xml::decode(&bytes))?, None)?,
+        VectorDriver::GPX => gpx::parse(&xml::decode(&bytes))?,
+        VectorDriver::KML => kml::parse(&xml::decode(&bytes), stem)?,
+        VectorDriver::KMZ => kml::parse_kmz(bytes, stem)?,
+        VectorDriver::TopoJSON => topojson::parse(&bytes)?,
+        #[cfg(feature = "osm")]
+        VectorDriver::OSM => osm::parse(bytes)?,
+        #[cfg(feature = "sqlite")]
+        VectorDriver::GPKG => gpkg_read::parse(bytes, &[])?,
+        #[cfg(feature = "hecras")]
+        VectorDriver::HECRAS => crate::drivers::hecras::driver::read_bytes(bytes, name, options)?,
+        _ => return Ok(None),
+    }))
+}
+
+/// Reads a format made of several files from memory: the main file (`.shp`, `.mif`) and its
+/// sidecars, which `sidecar` returns by extension (`dbf`, `prj`, `cpg`, `mid`; lowercase).
+pub(crate) fn read_parts(
+    main: &[u8],
+    name: &str,
+    driver: VectorDriver,
+    sidecar: &dyn Fn(&str) -> Option<Vec<u8>>,
+    options: &VectorOpenOptions,
+) -> Result<Vec<Layer>> {
+    let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+    let text = |ext: &str| sidecar(ext).map(|b| String::from_utf8_lossy(&b).into_owned());
+    match driver {
+        VectorDriver::Shapefile => {
+            let dbf = sidecar("dbf");
+            let prj_name = std::path::Path::new(name).with_extension("prj");
+            let prj = sidecar("prj").and_then(|bytes| shapefile::decode_prj(bytes, &prj_name.display().to_string()));
+            Ok(vec![shapefile::parse(main, dbf.as_deref(), prj.as_deref(), text("cpg").as_deref(), stem, &options.shapefile)?])
+        }
+        VectorDriver::MapInfo if crate::formats::extension(name).as_deref() == Some("tab") => {
+            let dat = sidecar("dat").ok_or_else(|| crate::Error::InvalidData(format!("'{name}': no .dat file")))?;
+            Ok(vec![tab::parse(main, &dat, sidecar("map").as_deref(), sidecar("id").as_deref(), stem)?])
+        }
+        VectorDriver::MapInfo => Ok(vec![mapinfo::parse(main, sidecar("mid").as_deref(), stem)?]),
+        d => Err(crate::Error::Unsupported(format!("the {} format is not made of several files", d.name()))),
+    }
+}
+
+/// Encodes layers with terrio's own driver for the format. `None` for formats made of several
+/// files (Shapefile, MapInfo). GML goes without its `.xsd`. Single-layer formats reject
+/// multi-layer input rather than discarding later layers.
+pub(crate) fn write_bytes(layers: &[Layer], driver: VectorDriver, options: &VectorWriteOptions) -> Result<Option<Vec<u8>>> {
+    let Some(first) = layers.first() else { return Err(crate::Error::InvalidArgument("no layers to write".into())) };
+    driver.ensure_built()?;
+    if layers.len() > 1
+        && matches!(
+            driver,
+            VectorDriver::GeoJSON
+                | VectorDriver::GeoJSONSeq
+                | VectorDriver::CSV
+                | VectorDriver::FlatGeobuf
+                | VectorDriver::Parquet
+                | VectorDriver::GML
+                | VectorDriver::Shapefile
+                | VectorDriver::MapInfo
+        )
+    {
+        return Err(crate::Error::InvalidArgument(format!(
+            "the {} format holds one layer: choose a layer, or write a GeoPackage",
+            driver.name()
+        )));
+    }
+    Ok(Some(match driver {
+        #[cfg(feature = "sqlite")]
+        VectorDriver::GPKG => geopackage::to_bytes_with_options(layers, options)?,
+        #[cfg(feature = "cad")]
+        VectorDriver::DXF | VectorDriver::DWG => cad::to_bytes(layers, driver)?,
+        VectorDriver::GPX => gpx::layers_to_string(layers)?.into_bytes(),
+        VectorDriver::KML => kml::to_string_styled(layers, &options.style_table)?.into_bytes(),
+        VectorDriver::KMZ => kml::kmz_bytes_styled(layers, &options.style_table, &options.kmz)?,
+        VectorDriver::TopoJSON => topojson::to_string(layers)?.into_bytes(),
+        VectorDriver::CityJSON => cityjson_write::to_bytes(layers, options.cityjson_version.unwrap_or_default())?,
+        VectorDriver::CityGML => {
+            citygml_write::to_bytes(layers, options.citygml_version.unwrap_or_default(), options.citygml_lod0_surface)?
+        }
+        #[cfg(feature = "flatgeobuf")]
+        VectorDriver::FlatGeobuf => flatgeobuf::to_bytes(first)?,
+        VectorDriver::GeoJSON => geojson::to_string(first, &options.geojson)?.into_bytes(),
+        VectorDriver::GeoJSONSeq => geojson::to_seq_string(first, &options.geojson)?.into_bytes(),
+        VectorDriver::CSV => csv::to_string(first, &options.csv)?.into_bytes(),
+        #[cfg(feature = "xlsx")]
+        VectorDriver::XLSX => xlsx::to_bytes(layers, &options.xlsx)?,
+        #[cfg(feature = "parquet")]
+        VectorDriver::Parquet => geoparquet::to_bytes(first)?,
+        // Without its schema file: readers infer the field types.
+        VectorDriver::GML => gml::to_string(first, "")?.into_bytes(),
+        _ => return Ok(None),
+    }))
+}
+
+/// The EPSG code to write for a layer's CRS: the layer's code when its WKT is absent or is the
+/// registry's definition of that code, otherwise only a code the WKT itself declares. Codes
+/// identified by matching parameters can be wrong (a US survey foot State Plane CRS matched to
+/// its metre twin), so a writer keeps the source WKT instead. ESRI codes the registry holds as
+/// EPSG codes (54009) are not EPSG codes.
+pub(crate) fn trusted_epsg(layer: &Layer) -> Option<u32> {
+    // The layer's WKT as a file's text, up to its first NUL, as GDAL reads it (and identified it
+    // in `fix_layer`): a `.prj` padded with NULs is its registry WKT.
+    let code = match (layer.crs_epsg(), layer.crs_wkt().map(terrio_crs::until_nul)) {
+        (code, None) => code,
+        (Some(code), Some(wkt)) if wbprojection::to_ogc_wkt(code).is_ok_and(|w| w == wkt) => Some(code),
+        // Only CRS codes: the registry can return a datum's or prime meridian's. And only of the
+        // WKT's kind: for a projected CRS without a code, it can return its geographic CRS's
+        // (WGS 84 for an Albers on WGS 84), which would be written in place of the projection.
+        (_, Some(wkt)) => wbprojection::epsg::epsg_from_wkt(wkt).filter(|c| wbprojection::to_ogc_wkt(*c).is_ok() && same_kind(wkt, *c)),
+    };
+    code.filter(|c| !crate::crs::is_esri_code(*c))
+}
+
+/// Whether an EPSG code is a CRS of a WKT's kind: projected for a projected CRS, geographic for a
+/// geographic one.
+fn same_kind(wkt: &str, code: u32) -> bool {
+    // By the first horizontal CRS node, a compound CRS's horizontal CRS's.
+    let projected = |w: &str| {
+        let upper = w.to_ascii_uppercase();
+        let first = |keys: &[&str]| keys.iter().filter_map(|k| upper.find(&format!("{k}["))).min();
+        match (
+            first(&["PROJCS", "PROJCRS", "PROJECTEDCRS"]),
+            first(&["GEOGCS", "GEOGCRS", "GEOGRAPHICCRS", "GEOCCS", "GEODCRS", "GEODETICCRS"]),
+        ) {
+            (Some(p), Some(g)) => p < g,
+            (p, _) => p.is_some(),
+        }
+    };
+    wbprojection::to_ogc_wkt(code).is_ok_and(|c| projected(&c) == projected(wkt))
+}
+
+/// The WKT to write for a layer's CRS: GDAL-style WKT with the EPSG authority when the code is
+/// trusted (so that GDAL and PROJ recognize it), and the stored definition otherwise.
+pub(crate) fn output_wkt(layer: &Layer) -> Option<String> {
+    match trusted_epsg(layer).and_then(|c| crate::crs::SpatialRef::from_epsg(c).ok()) {
+        Some(s) => super::wkt::gdal_wkt(&s),
+        None => crate::crs::SpatialRef::from_layer(layer).to_file_wkt(),
+    }
+}
+
+/// The EPSG code naming a layer's CRS in formats that can only name it by code (GeoJSON, GML):
+/// the trusted code, or else the identified one.
+pub(crate) fn naming_epsg(layer: &Layer) -> Option<u32> {
+    trusted_epsg(layer).or_else(|| crate::crs::SpatialRef::from_layer(layer).epsg)
+}
+
+/// The geometry type every feature has, as GDAL declares a layer it writes; `None` when they
+/// differ (GDAL then declares `GEOMETRY`, keeping each feature's type) or there are none.
+pub(crate) fn uniform_type(layer: &Layer) -> Option<GeometryType> {
+    let mut types = layer.features.iter().filter_map(|f| f.geometry.as_ref()).map(|g| g.geom_type());
+    let first = types.next()?;
+    types.all(|t| t == first).then_some(first)
+}
+
+/// Builds polygons from rings by containment, whatever their orientation, as GDAL's
+/// `organizePolygons` does: a ring inside an odd number of others is a hole of the smallest ring
+/// containing it. Rings of fewer than three points are dropped; several polygons make a
+/// multipolygon.
+pub(crate) fn polygons_from_rings(rings: Vec<Vec<wbvector::Coord>>) -> Option<wbvector::Geometry> {
+    use wbvector::{Geometry, Ring};
+    let rings: Vec<Ring> = rings
+        .into_iter()
+        .map(|mut cs| {
+            if cs.len() > 1 && cs.first().map(|c| (c.x, c.y)) == cs.last().map(|c| (c.x, c.y)) {
+                cs.pop();
+            }
+            Ring::new(cs)
+        })
+        .filter(|r| r.len() >= 3)
+        .collect();
+    // Like GDAL, decide with the first vertex not on the other ring's boundary.
+    let inside = |a: &Ring, b: &Ring| a.0.iter().find(|p| !on_boundary(b, p.x, p.y)).is_some_and(|p| shapefile::ring_contains(b, p.x, p.y));
+    let depth: Vec<usize> =
+        rings.iter().enumerate().map(|(i, r)| rings.iter().enumerate().filter(|(j, o)| *j != i && inside(r, o)).count()).collect();
+    // The rings are moved into the polygons: exteriors first, then each hole to its owner.
+    let mut rings: Vec<Option<Ring>> = rings.into_iter().map(Some).collect();
+    let mut polygons: Vec<(usize, Ring, Vec<Ring>)> = Vec::new();
+    for (i, r) in rings.iter_mut().enumerate() {
+        if depth[i].is_multiple_of(2)
+            && let Some(r) = r.take()
+        {
+            polygons.push((i, r, Vec::new()));
+        }
+    }
+    let areas: Vec<f64> = polygons.iter().map(|(_, e, _)| e.signed_area().abs()).collect();
+    for r in rings.into_iter().flatten() {
+        let owner = polygons
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, e, _))| inside(&r, e))
+            .min_by(|a, b| areas[a.0].total_cmp(&areas[b.0]))
+            .map(|(k, _)| k);
+        if let Some(k) = owner {
+            polygons[k].2.push(r);
+        }
+    }
+    let mut polygons: Vec<(Ring, Vec<Ring>)> = polygons.into_iter().map(|(_, e, h)| (e, h)).collect();
+    match polygons.len() {
+        0 => None,
+        1 => {
+            let (exterior, interiors) = polygons.pop()?;
+            Some(Geometry::Polygon { exterior, interiors })
+        }
+        _ => Some(Geometry::MultiPolygon(polygons)),
+    }
+}
+
+/// Whether a point lies on a ring's boundary.
+fn on_boundary(r: &wbvector::Ring, x: f64, y: f64) -> bool {
+    let cs = &r.0;
+    (0..cs.len()).any(|i| {
+        let (a, b) = (&cs[i], &cs[(i + 1) % cs.len()]);
+        let cross = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+        let scale = (b.x - a.x).abs().max((b.y - a.y).abs()).max(1e-300);
+        cross.abs() <= 1e-12 * scale && x >= a.x.min(b.x) && x <= a.x.max(b.x) && y >= a.y.min(b.y) && y <= a.y.max(b.y)
+    })
+}
+
+#[cfg(test)]
+mod byte_writer_layer_tests {
+    use super::*;
+    #[test]
+    fn duplicate_declared_fields_keep_positions_and_reserved_names() {
+        let names = ["count", "count", "count_2", "total", "", "field_5", "Count"];
+        let names = unique_column_names(names.into_iter().map(str::to_string).collect());
+        assert_eq!(names, ["count", "count_3", "count_2", "total", "field_5_2", "field_5", "Count"]);
+        let fields = vec![
+            wbvector::FieldDef::new("value", wbvector::FieldType::Integer).width(12),
+            wbvector::FieldDef::new("value", wbvector::FieldType::Float).width(24).precision(5),
+        ];
+        let fields: Vec<_> = unique_field_defs(fields).collect();
+        assert_eq!(fields[0].name, "value");
+        assert_eq!(fields[1].name, "value_2");
+        assert_eq!(fields[0].field_type, wbvector::FieldType::Integer);
+        assert_eq!(fields[1].field_type, wbvector::FieldType::Float);
+        assert_eq!((fields[0].width, fields[1].width, fields[1].precision), (12, 24, 5));
+    }
+
+    #[test]
+    fn single_layer_byte_formats_refuse_to_drop_other_layers() {
+        let layers = [Layer::new("first"), Layer::new("second")];
+        for driver in [
+            VectorDriver::GeoJSON,
+            VectorDriver::GeoJSONSeq,
+            VectorDriver::CSV,
+            VectorDriver::FlatGeobuf,
+            VectorDriver::Parquet,
+            VectorDriver::GML,
+            VectorDriver::Shapefile,
+            VectorDriver::MapInfo,
+        ] {
+            if driver.ensure_built().is_ok() {
+                assert!(
+                    matches!(write_bytes(&layers,driver,&Default::default()),Err(crate::Error::InvalidArgument(message)) if message.contains("one layer")),
+                    "{driver:?}"
+                );
+            }
+        }
+        let output = write_bytes(&layers[..1], VectorDriver::GeoJSON, &Default::default()).unwrap().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["features"].as_array().unwrap().len(), 0);
+    }
+}

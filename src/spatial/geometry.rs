@@ -148,6 +148,9 @@ impl Geometry {
     pub fn unary_union(&self) -> Result<Self> {
         let mut polygons = Vec::new();
         collect_polygons(&self.0, &mut polygons);
+        if polygons.len() == 1 {
+            return Ok(Self(polygons[0].clone().into()));
+        }
         if !polygons.is_empty() {
             let result = union_polygons(&polygons)?;
             return Ok(Self(if result.0.len() == 1 {
@@ -227,10 +230,10 @@ pub fn from_geo(g: &geo::Geometry<f64>) -> wbvector::Geometry {
         _ => unreachable!("unsupported geometry primitive"),
     }
 }
-fn collect_lines(g: &geo::Geometry<f64>, out: &mut Vec<geo::LineString<f64>>) {
+fn collect_lines<'a>(g: &'a geo::Geometry<f64>, out: &mut Vec<&'a geo::LineString<f64>>) {
     match g {
-        geo::Geometry::LineString(l) => out.push(l.clone()),
-        geo::Geometry::MultiLineString(ls) => out.extend(ls.0.iter().cloned()),
+        geo::Geometry::LineString(l) => out.push(l),
+        geo::Geometry::MultiLineString(ls) => out.extend(ls.0.iter()),
         geo::Geometry::GeometryCollection(gs) => {
             for g in &gs.0 {
                 collect_lines(g, out)
@@ -239,10 +242,10 @@ fn collect_lines(g: &geo::Geometry<f64>, out: &mut Vec<geo::LineString<f64>>) {
         _ => {}
     }
 }
-fn collect_polygons(g: &geo::Geometry<f64>, out: &mut Vec<geo::Polygon<f64>>) {
+fn collect_polygons<'a>(g: &'a geo::Geometry<f64>, out: &mut Vec<&'a geo::Polygon<f64>>) {
     match g {
-        geo::Geometry::Polygon(p) => out.push(p.clone()),
-        geo::Geometry::MultiPolygon(ps) => out.extend(ps.0.iter().cloned()),
+        geo::Geometry::Polygon(p) => out.push(p),
+        geo::Geometry::MultiPolygon(ps) => out.extend(ps.0.iter()),
         geo::Geometry::GeometryCollection(gs) => {
             for g in &gs.0 {
                 collect_polygons(g, out)
@@ -274,7 +277,7 @@ fn add_intersections(a: geo::Line<f64>, b: geo::Line<f64>, mut f: impl FnMut(geo
         None => {}
     }
 }
-fn union_lines(lines: &[geo::LineString<f64>]) -> Vec<geo::LineString<f64>> {
+fn union_lines(lines: &[&geo::LineString<f64>]) -> Vec<geo::LineString<f64>> {
     let edges: Vec<_> = lines
         .iter()
         .enumerate()
@@ -417,14 +420,29 @@ impl<T: Copy> STRtree<T> {
 // geo 0.33's ring validation compares every segment pair. Index the same
 // robust intersection predicate so detailed catchments do not take quadratic time.
 fn valid_ring(ring: &geo::LineString<f64>) -> bool {
-    let mut ring = ring.clone();
-    ring.0.dedup();
+    let mut deduplicated;
+    let ring = if ring.0.windows(2).any(|p| p[0] == p[1]) {
+        deduplicated = ring.clone();
+        deduplicated.0.dedup();
+        &deduplicated
+    } else {
+        ring
+    };
     let edges: Vec<_> = ring.lines().collect();
     if ring.0.len() < 4 || ring.0.first() != ring.0.last() {
         return false;
     }
-    let points: HashSet<_> = ring.0.iter().map(|p| key(*p)).collect();
-    if points.len() < 3 {
+    let mut distinct = Vec::with_capacity(3);
+    for point in &ring.0 {
+        let k = key(*point);
+        if !distinct.contains(&k) {
+            distinct.push(k);
+            if distinct.len() == 3 {
+                break;
+            }
+        }
+    }
+    if distinct.len() < 3 {
         return false;
     }
     let index = RTree::bulk_load(
@@ -463,6 +481,9 @@ fn valid_polygon(p: &geo::Polygon<f64>) -> bool {
         .all(valid_ring)
     {
         return false;
+    }
+    if p.interiors().is_empty() {
+        return true;
     }
     let outer = geo::Polygon::new(p.exterior().clone(), vec![]);
     let outer = PreparedGeometry::from(&outer);
@@ -521,7 +542,7 @@ fn valid_geometry(g: &geo::Geometry<f64>) -> bool {
         }
         geo::Geometry::MultiLineString(ls) => {
             ls.0.iter()
-                .all(|l| valid_geometry(&geo::Geometry::LineString(l.clone())))
+                .all(|l| l.0.is_empty() || l.0.iter().any(|p| Some(p) != l.0.first()))
         }
         geo::Geometry::GeometryCollection(gs) => gs.0.iter().all(valid_geometry),
         _ => true,
@@ -532,8 +553,8 @@ fn valid_geometry(g: &geo::Geometry<f64>) -> bool {
 /// with union interior on just their left side; trace those edges into rings.
 /// This preserves original vertices, including nearly collinear vertices that
 /// fixed-precision overlay would remove and that matter to exact topology.
-fn union_polygons(polygons: &[geo::Polygon<f64>]) -> Result<geo::MultiPolygon<f64>> {
-    use geo::{Area, LinesIter, Orient, coordinate_position::CoordPos, dimensions::Dimensions};
+fn union_polygons(polygons: &[&geo::Polygon<f64>]) -> Result<geo::MultiPolygon<f64>> {
+    use geo::{Area, LinesIter, Orient, indexed::IntervalTreeMultiPolygon};
     use std::collections::HashMap;
     let polygons: Vec<_> = polygons
         .iter()
@@ -551,24 +572,10 @@ fn union_polygons(polygons: &[geo::Polygon<f64>]) -> Result<geo::MultiPolygon<f6
             })
             .collect(),
     );
-    let mut overlaps = vec![Vec::new(); polygons.len()];
-    for (i, p) in polygons.iter().enumerate() {
-        let Some(r) = p.bounding_rect() else { continue };
-        for candidate in bounds.locate_in_envelope_intersecting(AABB::from_corners(
-            [r.min().x, r.min().y],
-            [r.max().x, r.max().y],
-        )) {
-            let j = candidate.value;
-            if j > i
-                && p.relate(&polygons[j])
-                    .get(CoordPos::Inside, CoordPos::Inside)
-                    == Dimensions::TwoDimensional
-            {
-                overlaps[i].push(j);
-                overlaps[j].push(i);
-            }
-        }
-    }
+    let containment: Vec<_> = polygons
+        .iter()
+        .map(|p| IntervalTreeMultiPolygon::new(&geo::MultiPolygon(vec![p.clone()])))
+        .collect();
     // Cancel exactly shared interior edges before constructing the noding index.
     let mut originals = HashMap::new();
     let mut internal = HashSet::new();
@@ -648,9 +655,11 @@ fn union_polygons(polygons: &[geo::Polygon<f64>]) -> Result<geo::MultiPolygon<f6
             start.x + (end.x - start.x) * 0.5,
             start.y + (end.y - start.y) * 0.5,
         );
-        if overlaps[owner]
-            .iter()
-            .any(|&other| polygons[other].contains(&mid))
+        if bounds
+            .locate_in_envelope_intersecting(AABB::from_point([mid.x(), mid.y()]))
+            .any(|candidate| {
+                candidate.value != owner && containment[candidate.value].contains(&mid)
+            })
         {
             continue;
         }

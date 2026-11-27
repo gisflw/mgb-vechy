@@ -1,12 +1,14 @@
-use anyhow::Result;
-use gdal::{
+#[path = "../src/spatial/mod.rs"]
+mod spatial;
+
+use crate::spatial::{
     Dataset, DriverManager,
     spatial_ref::SpatialRef,
     vector::{
-        Feature, FieldDefn, FieldValue, Geometry, LayerAccess, LayerOptions, OGRFieldType,
-        OGRwkbGeometryType,
+        Feature, FieldDefn, FieldValue, Geometry, LayerOptions, OGRFieldType, OGRwkbGeometryType,
     },
 };
+use anyhow::Result;
 use mgb::prepro::{AggregationSpec, aggregate_roi_dataset, define_roi_dataset};
 use std::path::Path;
 
@@ -49,7 +51,7 @@ fn geometry_union_centroids_and_worker_determinism() -> Result<()> {
     assert!(
         !Dataset::open(&minis.catchments)?
             .layer(0)?
-            .has_capability(gdal::vector::LayerCaps::OLCFastSpatialFilter)
+            .has_capability(crate::spatial::vector::LayerCaps::OLCFastSpatialFilter)
     );
     assert_eq!(
         values(&minis.segments)?
@@ -118,10 +120,10 @@ fn accepts_normalized_source_identifier_types() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut spec = spec(temp.path());
         let id = match ty {
-            OGRFieldType::OFTInteger => FieldValue::IntegerValue(10),
+            OGRFieldType::OFTInteger => FieldValue::Integer(10),
             OGRFieldType::OFTInteger64 => integer(9_007_199_254_740_993),
-            OGRFieldType::OFTReal => FieldValue::RealValue(10.5),
-            _ => FieldValue::StringValue("010".into()),
+            OGRFieldType::OFTReal => FieldValue::Real(10.5),
+            _ => FieldValue::Text("010".into()),
         };
         spec.outlet_ids = vec![
             match ty {
@@ -248,10 +250,10 @@ fn geometric_union_preserves_summed_metrics_and_rejects_malformed_roi() -> Resul
             if id == 1 { None } else { Some(integer(1)) },
             Some(integer(1)),
             Some(integer(1)),
-            Some(FieldValue::RealValue(5.)),
-            Some(FieldValue::RealValue(10.)),
-            Some(FieldValue::RealValue(2.)),
-            Some(FieldValue::RealValue(if id == 1 { 4. } else { 2. })),
+            Some(FieldValue::Real(5.)),
+            Some(FieldValue::Real(10.)),
+            Some(FieldValue::Real(2.)),
+            Some(FieldValue::Real(if id == 1 { 4. } else { 2. })),
             Some(integer(1)),
         ]);
     }
@@ -297,7 +299,7 @@ fn geometric_union_preserves_summed_metrics_and_rejects_malformed_roi() -> Resul
         match label {
             "duplicate" => altered[1][0] = Some(integer(1)),
             "ids" => altered[1][0] = Some(integer(9)),
-            "numeric" => altered[0][4] = Some(FieldValue::RealValue(f64::NAN)),
+            "numeric" => altered[0][4] = Some(FieldValue::Real(f64::NAN)),
             "integer" => altered[0][2] = None,
             "cycle" => altered[0][1] = Some(integer(2)),
             _ => {}

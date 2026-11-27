@@ -1,0 +1,1113 @@
+// SPDX-FileCopyrightText: Copyright (c) 2004, Frank Warmerdam
+// SPDX-FileCopyrightText: Copyright (c) 2007-2016, Even Rouault <even.rouault at spatialys.com>
+// SPDX-FileCopyrightText: Copyright (c) 2010, Kyle Shannon <kyle at pobox dot com>
+// SPDX-FileCopyrightText: Copyright (c) 2021, CLS
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+//
+// Derived from (translated to Rust and modified):
+//   GDAL v3.13.3:
+//     frmts/netcdf/netcdfdataset.cpp
+
+//! NetCDF (classic CDF-1/2/5 and netCDF-4/HDF5), read with the pure-Rust `netcdf-reader` crate
+//! and interpreted as GDAL's netCDF driver does: one variable at a time (a file with several
+//! opens its first; `NETCDF:"file.nc":var` selects one), its last two dimensions as rows and
+//! columns and any others as bands (a 3-D variable whose last dimension is `bands` or `band`, as
+//! EMIT's radiance and reflectance, has it as bands and its first two as rows and columns), the
+//! geotransform from the coordinate variables (south-up grids turned north-up), the CRS from the
+//! CF grid mapping, `_FillValue` as nodata, and `scale_factor`/`add_offset` reported as metadata
+//! (the values stay packed).
+
+use super::common;
+use crate::formats::RasterDriver;
+use crate::{Error, RasterDataset, Result};
+use hdf5_reader::messages::HdfMessage;
+use hdf5_reader::object_header::ObjectHeader;
+use netcdf_reader::{NcAttrValue, NcAttribute, NcFile, NcFormat, NcGroup, NcType, NcVariable};
+use std::path::Path;
+use wbraster::CrsInfo;
+use wbraster::raster::RasterData;
+
+fn err(path: &Path, e: impl std::fmt::Display) -> Error {
+    Error::InvalidData(format!("{}: {e}", path.display()))
+}
+
+/// Parses GDAL's subdataset syntax, `NETCDF:"file.nc":var` (or unquoted): `(file, variable)`.
+pub(crate) fn parse_subdataset(s: &str) -> Option<(String, String)> {
+    let rest = s.get(..7).filter(|p| p.eq_ignore_ascii_case("NETCDF:")).map(|_| &s[7..])?;
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let (file, var) = quoted.split_once("\":")?;
+        return Some((file.to_string(), var.to_string()));
+    }
+    let (file, var) = rest.rsplit_once(':')?;
+    Some((file.to_string(), var.to_string()))
+}
+
+/// netCDF's extensions: an HDF5 file named with one of them is a netCDF-4 file.
+pub(crate) const EXTENSIONS: &[&str] = &["nc", "cdf", "nc2", "nc3", "nc4", "gmac"];
+
+/// Whether a file is a netCDF file: a classic one, or an HDF5 one with one of netCDF's extensions
+/// (GDAL's HDF5 driver reads the others).
+pub(crate) fn is_netcdf(path: &Path) -> bool {
+    let mut b = [0u8; 8];
+    if std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b)).is_err() {
+        return false;
+    }
+    let netcdf_ext = path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.iter().any(|n| e.eq_ignore_ascii_case(n)));
+    b.starts_with(b"CDF") || (netcdf_ext && super::hdf5::has_signature(path))
+}
+
+/// Whether a `GDAL` global attribute names GDAL 1.9 or later, the netCDF driver that writes
+/// CF-conformant files (`NCDFIsGDALVersionGTE(version, 1900)`): `GDAL 3.12.1, released ...`.
+fn gdal_attribute_marks_cf_netcdf(version: &str) -> bool {
+    let Some(rest) = version.get(..5).filter(|p| p.eq_ignore_ascii_case("GDAL ")).map(|_| &version[5..]) else {
+        return false;
+    };
+    // 2.0dev of 2011/12/29 was renamed 1.10dev.
+    if version.eq_ignore_ascii_case("GDAL 2.0dev, released 2011/12/29") {
+        return true;
+    }
+    let starts = |p: &str| rest.get(..p.len()).is_some_and(|r| r.eq_ignore_ascii_case(p));
+    if starts("1.9dev") {
+        return true;
+    }
+    if starts("1.8dev") {
+        return false;
+    }
+    // C's `atoi` of each of the first four `.`-separated tokens, clamped to 0..=99.
+    let atoi = |t: &str| {
+        let t = t.trim_start();
+        let (sign, digits) = match t.as_bytes().first() {
+            Some(b'-') => (-1i64, &t[1..]),
+            Some(b'+') => (1, &t[1..]),
+            _ => (1, t),
+        };
+        let n: i64 = digits.bytes().take_while(u8::is_ascii_digit).fold(0, |n, d| (n * 10 + i64::from(d - b'0')).min(1000));
+        (sign * n).clamp(0, 99)
+    };
+    let mut v = [0i64; 4];
+    for (slot, token) in v.iter_mut().zip(rest.split('.')) {
+        *slot = atoi(token);
+    }
+    let version =
+        if v[0] > 1 || v[1] >= 10 { v[0] * 1_000_000 + v[1] * 10_000 + v[2] * 100 } else { v[0] * 1000 + v[1] * 100 + v[2] * 10 + v[3] };
+    version >= 1900
+}
+
+fn attr<'a>(v: &'a NcVariable, name: &str) -> Option<&'a NcAttrValue> {
+    v.attributes().iter().find(|a| a.name == name).map(|a| &a.value)
+}
+
+fn attr_str(v: &NcVariable, name: &str) -> Option<String> {
+    attr(v, name).and_then(NcAttrValue::as_string)
+}
+
+fn attr_f64(v: &NcVariable, name: &str) -> Option<f64> {
+    attr(v, name).and_then(NcAttrValue::as_f64)
+}
+
+/// An attribute's value as GDAL's netCDF driver writes it in metadata: text as it is, numbers
+/// as C formats them (`%.8g` for floats, `%.16g` for doubles), several in braces (`{0,255}`).
+/// A compound, opaque or non-string vlen attribute is empty, as GDAL 3.13 leaves it.
+fn attr_text(a: &NcAttribute) -> String {
+    let list = |parts: Vec<String>| if parts.len() == 1 { parts[0].clone() } else { format!("{{{}}}", parts.join(",")) };
+    match &a.value {
+        NcAttrValue::Chars(s) => s.clone(),
+        NcAttrValue::Strings(v) => v.join(","),
+        NcAttrValue::Bytes(v) => list(v.iter().map(i8::to_string).collect()),
+        NcAttrValue::UBytes(v) => list(v.iter().map(u8::to_string).collect()),
+        NcAttrValue::Shorts(v) => list(v.iter().map(i16::to_string).collect()),
+        NcAttrValue::UShorts(v) => list(v.iter().map(u16::to_string).collect()),
+        NcAttrValue::Ints(v) => list(v.iter().map(i32::to_string).collect()),
+        NcAttrValue::UInts(v) => list(v.iter().map(u32::to_string).collect()),
+        NcAttrValue::Int64s(v) => list(v.iter().map(i64::to_string).collect()),
+        NcAttrValue::UInt64s(v) => list(v.iter().map(u64::to_string).collect()),
+        NcAttrValue::Floats(v) => list(v.iter().map(|x| format_g(f64::from(*x), 8)).collect()),
+        NcAttrValue::Doubles(v) => list(v.iter().map(|x| format_g(*x, 16)).collect()),
+        NcAttrValue::UserDefined { .. } => String::new(),
+    }
+}
+
+/// A number as C's `printf("%.{precision}g")` writes it.
+fn format_g(x: f64, precision: usize) -> String {
+    if x.is_nan() {
+        return "nan".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    if x == 0.0 {
+        return if x.is_sign_negative() { "-0".into() } else { "0".into() };
+    }
+    let p = precision.max(1);
+    let sci = format!("{:.*e}", p - 1, x);
+    let (mantissa, exponent) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exponent.parse().unwrap_or(0);
+    let trim =
+        |s: &str| -> String { if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s.to_string() } };
+    if exp < -4 || exp >= p as i32 {
+        format!("{}e{}{:02}", trim(mantissa), if exp < 0 { '-' } else { '+' }, exp.abs())
+    } else {
+        trim(&format!("{:.*}", (p as i32 - 1 - exp).max(0) as usize, x))
+    }
+}
+
+/// A coordinate value as GDAL writes it in `NETCDF_DIM_*` metadata: by the variable's type.
+fn coordinate_text(v: f64, t: &NcType) -> String {
+    match t {
+        NcType::Float => format_g(v, 8),
+        NcType::Double => format_g(v, 16),
+        // Integers, as integers when they are (values were read as doubles).
+        _ if v.fract() == 0.0 && v.abs() < 9.007_199_254_740_992e15 => format!("{}", v as i64),
+        _ => format_g(v, 16),
+    }
+}
+
+/// The netCDF type code of a type (`NC_SHORT` is 3), as GDAL's `NETCDF_DIM_<dim>_DEF` gives it.
+fn type_code(t: &NcType) -> u8 {
+    match t {
+        NcType::Byte => 1,
+        NcType::Char => 2,
+        NcType::Short => 3,
+        NcType::Int => 4,
+        NcType::Float => 5,
+        NcType::Double => 6,
+        NcType::UByte => 7,
+        NcType::UShort => 8,
+        NcType::UInt => 9,
+        NcType::Int64 => 10,
+        NcType::UInt64 => 11,
+        _ => 0,
+    }
+}
+
+/// The value of a signed type's bits read as unsigned (`_Unsigned = "true"`): negative values
+/// of `Byte`, `Short` and `Int` wrap around, others are kept, as GDAL 3.12.2 reads them.
+fn as_unsigned(v: f64, t: &NcType) -> f64 {
+    let bits = match t {
+        NcType::Byte => 8,
+        NcType::Short => 16,
+        NcType::Int => 32,
+        _ => return v,
+    };
+    if v < 0.0 { v + 2f64.powi(bits) } else { v }
+}
+
+/// Replaces the values outside `[lo, hi]` with the nodata value, as GDAL's netCDF driver applies
+/// a variable's `valid_range` (or `valid_min` and `valid_max`).
+fn mask_outside(data: &mut RasterData, lo: f64, hi: f64, nodata: f64) {
+    macro_rules! mask {
+        ($($variant:ident),*) => {
+            match data {
+                $(RasterData::$variant(values) => {
+                    for x in values.iter_mut() {
+                        let f = *x as f64;
+                        if f < lo || f > hi {
+                            *x = nodata as _;
+                        }
+                    }
+                })*
+            }
+        };
+    }
+    mask!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
+}
+
+/// A variable and the groups it is in (the root first).
+struct VarRef<'a> {
+    groups: Vec<&'a NcGroup>,
+    v: &'a NcVariable,
+    /// Its full name as GDAL names it: `var` in the root group, `/group/var` below it.
+    full: String,
+}
+
+impl VarRef<'_> {
+    /// The path `netcdf-reader` reads it by: `group/subgroup/var`.
+    fn read_path(&self) -> String {
+        self.full.trim_start_matches('/').to_string()
+    }
+
+    /// The full name GDAL gives a variable visible from this one's group: `lon` in the root
+    /// group, `/group/lon` below it.
+    fn full_name(&self, name: &str) -> Option<String> {
+        let (path, _) = self.lookup(name)?;
+        Some(if path.contains('/') { format!("/{path}") } else { path })
+    }
+
+    /// A variable named `name` visible from this one's group (its group, then the enclosing
+    /// ones), or by its absolute path (`/group/var`), with its read path.
+    fn lookup(&self, name: &str) -> Option<(String, &NcVariable)> {
+        if let Some(abs) = name.strip_prefix('/') {
+            let mut parts: Vec<&str> = abs.split('/').filter(|p| !p.is_empty()).collect();
+            let leaf = parts.pop()?;
+            let mut g = *self.groups.first()?;
+            for p in &parts {
+                g = g.groups.iter().find(|c| c.name == *p)?;
+            }
+            let v = g.variables.iter().find(|v| v.name == leaf)?;
+            return Some((abs.trim_matches('/').to_string(), v));
+        }
+        self.lookup_relative(name)
+    }
+
+    fn lookup_relative(&self, name: &str) -> Option<(String, &NcVariable)> {
+        for depth in (0..self.groups.len()).rev() {
+            if let Some(v) = self.groups[depth].variables.iter().find(|v| v.name == name) {
+                let prefix: Vec<&str> = self.groups[1..=depth].iter().map(|g| g.name.as_str()).collect();
+                let path = if prefix.is_empty() { name.to_string() } else { format!("{}/{name}", prefix.join("/")) };
+                return Some((path, v));
+            }
+        }
+        None
+    }
+}
+
+/// Every variable, in GDAL 3.13.3's order: the root group's in definition order, then each subgroup's
+/// (in definition order, recursively). A group that does not track creation order is listed by name.
+fn all_variables<'a>(
+    f: &'a NcFile,
+    path: &Path,
+    hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf5File>,
+    ordered: bool,
+) -> Result<Vec<VarRef<'a>>> {
+    let root = f.root_group().map_err(|e| err(path, e))?;
+    let classic = matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5);
+    // NetCDF-4 groups and variables come in the creation order of their HDF5 links when the group
+    // tracks it, as netCDF-4 groups do: their definition order. netCDF lists the links of a group
+    // that does not track it by name. The file is opened again, once, to tell.
+    let h5 = std::cell::OnceCell::new();
+    let sort_by_name = |group_path: &str| -> bool {
+        // Explicit variable lookup needs no ordering. In memory this also avoids copying the
+        // entire input into the auxiliary HDF5 reader; classic files need no HDF5 reader either.
+        if !ordered || classic {
+            return false;
+        }
+        let header = || {
+            let h = h5.get_or_init(hdf5).as_ref()?;
+            let mut g = h.root_group().ok()?;
+            for part in group_path.split('/').filter(|p| !p.is_empty()) {
+                g = g.group(part).ok()?;
+            }
+            ObjectHeader::parse_at_storage(g.storage(), g.address(), g.offset_size(), g.length_size()).ok()
+        };
+        // No Link Info message means untracked links, sorted by name. If reopening or
+        // parsing the header fails, retain the reader's order rather than guessing.
+        header().is_some_and(|h| !h.messages.iter().any(|m| matches!(m, HdfMessage::LinkInfo(li) if li.creation_order_tracked)))
+    };
+    fn visit<'a>(chain: Vec<&'a NcGroup>, prefix: &str, sort_by_name: &dyn Fn(&str) -> bool, out: &mut Vec<VarRef<'a>>) {
+        let g = *chain.last().unwrap_or(&chain[0]);
+        let mut vars: Vec<&NcVariable> = g.variables.iter().collect();
+        let mut groups: Vec<&NcGroup> = g.groups.iter().collect();
+        if (vars.len() > 1 || groups.len() > 1) && sort_by_name(prefix) {
+            vars.sort_by(|a, b| a.name.cmp(&b.name));
+            groups.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        for v in vars {
+            let full = if prefix.is_empty() { v.name.clone() } else { format!("{prefix}/{}", v.name) };
+            out.push(VarRef { groups: chain.clone(), v, full });
+        }
+        for c in groups {
+            let mut next = chain.clone();
+            next.push(c);
+            visit(next, &format!("{prefix}/{}", c.name), sort_by_name, out);
+        }
+    }
+    let mut out = Vec::new();
+    visit(vec![root], "", &sort_by_name, &mut out);
+    Ok(out)
+}
+
+/// The raster variables: two or more dimensions of a numeric type, and not a coordinate or bounds
+/// variable.
+fn data_variables<'a>(vars: &'a [VarRef<'a>]) -> Vec<&'a VarRef<'a>> {
+    let bounds: Vec<String> = vars.iter().filter_map(|r| attr_str(r.v, "bounds")).collect();
+    vars.iter()
+        .filter(|r| r.v.ndim() >= 2 && !r.v.is_coordinate_variable() && !bounds.contains(&r.v.name) && r.v.dtype().is_primitive())
+        .collect()
+}
+
+/// GDAL's name of a netCDF type in subdataset descriptions.
+fn type_description(t: &NcType) -> &'static str {
+    match t {
+        NcType::Byte => "8-bit integer",
+        NcType::Char => "8-bit character",
+        NcType::Short => "16-bit integer",
+        NcType::Int => "32-bit integer",
+        NcType::Float => "32-bit floating-point",
+        NcType::Double => "64-bit floating-point",
+        NcType::UByte => "8-bit unsigned integer",
+        NcType::UShort => "16-bit unsigned integer",
+        NcType::UInt => "32-bit unsigned integer",
+        NcType::Int64 => "64-bit integer",
+        NcType::UInt64 => "64-bit unsigned integer",
+        _ => "",
+    }
+}
+
+/// The subdatasets of a file, `(name, description)`, as GDAL lists them
+/// (`netCDFDataset::CreateSubDatasetList()`): every variable of two or more dimensions.
+fn subdatasets(vars: &[VarRef], file: &str) -> Vec<(String, String)> {
+    vars.iter()
+        .filter(|r| r.v.ndim() >= 2)
+        .map(|r| {
+            let name = if r.full.contains([' ', ':']) {
+                format!("NETCDF:\"{file}\":\"{}\"", r.full)
+            } else {
+                format!("NETCDF:\"{file}\":{}", r.full)
+            };
+            let dims: Vec<String> = r.v.dimensions().iter().map(|d| d.size.to_string()).collect();
+            let label = attr_str(r.v, "standard_name").unwrap_or_else(|| r.full.clone());
+            (name, format!("[{}] {label} ({})", dims.join("x"), type_description(r.v.dtype())))
+        })
+        .collect()
+}
+
+/// The paths of a file's raster variables (`Band1`, `/group/Band1`), as [`read`] names them.
+pub(crate) fn data_variable_paths(path: &Path) -> Result<Vec<String>> {
+    let f = NcFile::open(path).map_err(|e| err(path, e))?;
+    let vars = all_variables(&f, path, &|| super::hdf5::open_file(path).ok(), true)?;
+    Ok(data_variables(&vars).iter().map(|r| r.full.clone()).collect())
+}
+
+use crate::info::INTERNAL;
+
+/// GDAL's metadata of a variable read as a raster: the attributes of the variable and of its
+/// coordinate variables (`var#attr`), its other dimensions (`NETCDF_DIM_EXTRA`, `_DEF`,
+/// `_VALUES`), and each band's (`BAND_<n>#NETCDF_VARNAME`, the variable's attributes, and the
+/// band's value along each other dimension, `BAND_<n>#NETCDF_DIM_<dim>`), the bands numbered with
+/// the last dimension varying fastest. Bands interleaved or complex get the attributes only.
+fn gdal_variable_metadata(f: &NcFile, var_ref: &VarRef, (y_dim, x_dim): (usize, usize), plain: bool, out: &mut Vec<(String, String)>) {
+    let var = var_ref.v;
+    let dims = var.dimensions();
+    // Variables are named by their full names (`/group/var` below the root), as GDAL names them.
+    for d in dims {
+        if let Some((_, c)) = var_ref.lookup(&d.name).filter(|(_, c)| c.ndim() == 1) {
+            let name = var_ref.full_name(&d.name).unwrap_or_else(|| d.name.clone());
+            out.extend(c.attributes().iter().map(|a| (format!("{name}#{}", a.name), attr_text(a))));
+        }
+    }
+    out.extend(var.attributes().iter().map(|a| (format!("{}#{}", var_ref.full, a.name), attr_text(a))));
+    // The grid mapping variable's too.
+    if let Some(gm) = attr_str(var, "grid_mapping").and_then(|g| g.split_whitespace().next().map(str::to_string))
+        && let Some((_, g)) = var_ref.lookup(&gm)
+    {
+        let name = var_ref.full_name(&gm).unwrap_or(gm);
+        out.extend(g.attributes().iter().map(|a| (format!("{name}#{}", a.name), attr_text(a))));
+    }
+    let extra: Vec<usize> = (0..dims.len()).filter(|&i| i != x_dim && i != y_dim).collect();
+    // Each other dimension's coordinate values, as text.
+    let mut values: Vec<Vec<String>> = Vec::new();
+    if !plain && !extra.is_empty() {
+        let names: Vec<&str> = extra.iter().map(|&i| dims[i].name.as_str()).collect();
+        out.push(("NETCDF_DIM_EXTRA".into(), format!("{{{}}}", names.join(","))));
+        for &i in &extra {
+            let d = &dims[i];
+            let coord = var_ref.lookup(&d.name).filter(|(_, c)| c.ndim() == 1);
+            let t = coord.as_ref().map_or(NcType::Int, |(_, c)| c.dtype().clone());
+            let vals: Vec<String> = match coord.and_then(|(p, _)| f.read_variable_as_f64(&p).ok()) {
+                Some(a) => a.iter().map(|v| coordinate_text(*v, &t)).collect(),
+                None => (0..d.size).map(|k| k.to_string()).collect(),
+            };
+            out.push((format!("NETCDF_DIM_{}_DEF", d.name), format!("{{{},{}}}", d.size, type_code(&t))));
+            let joined = if vals.len() == 1 { vals[0].clone() } else { format!("{{{}}}", vals.join(",")) };
+            out.push((format!("NETCDF_DIM_{}_VALUES", d.name), joined));
+            values.push(vals);
+        }
+    }
+    let sizes: Vec<usize> = if plain { Vec::new() } else { extra.iter().map(|&i| dims[i].size as usize).collect() };
+    let bands: usize = sizes.iter().product::<usize>().max(1);
+    // The packing's exact values, for the bands' scales and offsets (GDAL's band scale and
+    // offset), as internal items: `TERRIO#BAND_<n>_SCALE`, `TERRIO#BAND_<n>_OFFSET`.
+    let packing = [("SCALE", attr_f64(var, "scale_factor")), ("OFFSET", attr_f64(var, "add_offset"))];
+    for b in 0..bands {
+        let n = b + 1;
+        for (what, value) in packing {
+            if let Some(v) = value {
+                out.push((format!("{INTERNAL}BAND_{n}_{what}"), format!("{v:?}")));
+            }
+        }
+        out.push((format!("BAND_{n}#NETCDF_VARNAME"), var.name.clone()));
+        out.extend(var.attributes().iter().map(|a| (format!("BAND_{n}#{}", a.name), attr_text(a))));
+        let mut rest = b;
+        let mut index = vec![0; sizes.len()];
+        for k in (0..sizes.len()).rev() {
+            index[k] = rest % sizes[k].max(1);
+            rest /= sizes[k].max(1);
+        }
+        for (k, &i) in extra.iter().enumerate().take(sizes.len()) {
+            if let Some(v) = values.get(k).and_then(|v| v.get(index[k])) {
+                out.push((format!("BAND_{n}#NETCDF_DIM_{}", dims[i].name), v.clone()));
+            }
+        }
+    }
+}
+
+/// Reads a NetCDF variable (by default the first data variable) as a raster. Variables below the
+/// root group are named by their path, `/group/var`.
+pub(crate) fn read(path: &Path, variable: Option<&str>) -> Result<RasterDataset> {
+    let f = NcFile::open(path).map_err(|e| err(path, e))?;
+    read_file(&f, path, &|| super::hdf5::open_file(path).ok(), variable)
+}
+
+/// Reads a NetCDF variable of a file held in memory: see [`read`]. `name` is the file name.
+pub(crate) fn read_bytes(bytes: &[u8], name: &str, variable: Option<&str>) -> Result<RasterDataset> {
+    let path = Path::new(name);
+    let f = NcFile::from_bytes(bytes).map_err(|e| err(path, e))?;
+    read_file(&f, path, &|| super::hdf5::open_bytes(bytes.to_vec(), name).ok(), variable)
+}
+
+fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf5File>, variable: Option<&str>) -> Result<RasterDataset> {
+    let vars = all_variables(f, path, hdf5, variable.is_none())?;
+    let candidates = data_variables(&vars);
+    let var = match variable {
+        Some(name) => {
+            let name = name.trim_matches('"');
+            let wanted = name.trim_start_matches('/');
+            vars.iter()
+                .find(|r| r.full.trim_start_matches('/') == wanted)
+                .filter(|r| r.v.ndim() >= 1)
+                .ok_or_else(|| err(path, format!("no raster variable '{name}'")))?
+        }
+        // The first data variable that no other names in its CF `coordinates` attribute (a
+        // geolocation array), as GDAL's netCDF driver ignores those to pick the raster; they stay
+        // subdatasets.
+        None => {
+            let geolocation: Vec<String> = vars
+                .iter()
+                .filter_map(|r| attr_str(r.v, "coordinates"))
+                .flat_map(|c| c.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+                .collect();
+            *candidates
+                .iter()
+                .find(|r| !geolocation.contains(&r.v.name))
+                .or(candidates.first())
+                .ok_or_else(|| err(path, "no variable with two or more dimensions"))?
+        }
+    };
+    let read_path = var.read_path();
+    let (var_ref, var) = (var, var.v);
+    let dims = var.dimensions();
+    let nd = dims.len();
+    // The dimensions of the rows and columns: the last two, or the first two before a trailing
+    // `bands` dimension (whose values are then pixel-interleaved).
+    let interleaved = trailing_bands(var);
+    let (y_dim, x_dim) = if interleaved { (0, 1) } else { (nd.saturating_sub(2), nd - 1) };
+    let cols = dims[x_dim].size as usize;
+    let rows = if nd >= 2 { dims[y_dim].size as usize } else { 1 };
+    let bands: usize = if interleaved {
+        dims[2].size as usize
+    } else if nd > 2 {
+        dims[..nd - 2]
+            .iter()
+            .try_fold(1usize, |acc, d| acc.checked_mul(d.size as usize))
+            .ok_or_else(|| err(path, "variable dimensions overflow"))?
+    } else {
+        1
+    };
+    if cols == 0 || rows == 0 || bands == 0 {
+        return Err(err(path, format!("variable '{}' has an empty dimension", var.name)));
+    }
+    // `_Unsigned` marks the signed types of netCDF-3; GDAL ignores it on `Int64`, which netCDF-4
+    // pairs with `UInt64`.
+    let unsigned = matches!(var.dtype(), NcType::Byte | NcType::Short | NcType::Int)
+        && attr_str(var, "_Unsigned").is_some_and(|s| s.eq_ignore_ascii_case("true"));
+    let name = read_path;
+    // The values band by band: pixel-interleaved ones are read through their bands axis first.
+    macro_rules! values {
+        ($t:ty) => {{
+            let a = f.read_variable::<$t>(&name).map_err(|e| err(path, e))?;
+            if interleaved { a.permuted_axes(vec![2, 0, 1]) } else { a }
+        }};
+    }
+    macro_rules! typed {
+        ($t:ty, $variant:ident) => {
+            RasterData::$variant(values!($t).iter().copied().collect())
+        };
+    }
+    // Signed types flagged `_Unsigned` keep their bits.
+    macro_rules! reinterpret {
+        ($t:ty, $u:ty, $variant:ident) => {
+            RasterData::$variant(values!($t).iter().map(|v| *v as $u).collect())
+        };
+    }
+    // A compound of two members of the same numeric type: GDAL's complex bands (`CInt16`,
+    // `CInt32`, `CFloat32`, `CFloat64`), read as pairs of real and imaginary bands.
+    let complex = complex_part(var.dtype());
+    let raster_bands = crate::declared::component_band_count(bands, complex.is_some())?;
+    // What the variable declares, before its values are read (see `crate::declared`).
+    match complex {
+        Some(part) => crate::declared::check(cols, rows, raster_bands, part, true)?,
+        None => {
+            let size = match var.dtype() {
+                NcType::Byte | NcType::UByte | NcType::Char => 1,
+                NcType::Short | NcType::UShort => 2,
+                NcType::Int | NcType::UInt | NcType::Float => 4,
+                _ => 8,
+            };
+            crate::declared::check_bytes(cols, rows, bands, size, false)?;
+        }
+    }
+    let data = match (var.dtype(), unsigned) {
+        _ if complex.is_some() => {
+            let part = complex.unwrap_or(wbraster::DataType::F32);
+            let raw = f.read_variable_native_bytes(&name).map_err(|e| err(path, e))?;
+            complex_bands(&raw, part, cols * rows, bands, interleaved)?
+        }
+        (NcType::Byte, false) => typed!(i8, I8),
+        (NcType::Byte, true) => reinterpret!(i8, u8, U8),
+        (NcType::UByte, _) | (NcType::Char, _) => typed!(u8, U8),
+        (NcType::Short, false) => typed!(i16, I16),
+        (NcType::Short, true) => reinterpret!(i16, u16, U16),
+        (NcType::UShort, _) => typed!(u16, U16),
+        (NcType::Int, false) => typed!(i32, I32),
+        (NcType::Int, true) => reinterpret!(i32, u32, U32),
+        (NcType::UInt, _) => typed!(u32, U32),
+        (NcType::Int64, _) => typed!(i64, I64),
+        (NcType::UInt64, _) => typed!(u64, U64),
+        (NcType::Float, _) => typed!(f32, F32),
+        (NcType::Double, _) => typed!(f64, F64),
+        (t, _) => return Err(Error::Unsupported(format!("{}: NetCDF type {t:?} is not supported", path.display()))),
+    };
+
+    // Coordinates: the variables named after the dimensions of the rows and columns.
+    // GDAL ignores coordinates not named or marked as spatial ones, unless the file comes from GMT
+    // or the variable has `res` and `transform` attributes.
+    let ignore_axis_checks = (attr(var, "res").is_some() && attr(var, "transform").is_some())
+        || f.global_attributes().is_ok_and(|a| a.iter().any(|a| a.name == "GMT_version"));
+    // The axis values, and whether they are stored as floats (spacing is checked more loosely).
+    let coord = |d: &str| -> Option<(Vec<f64>, bool, bool)> {
+        let (p, v) = var_ref.lookup(d)?;
+        let spatial = ignore_axis_checks || is_spatial_axis(v);
+        let values = (v.ndim() == 1 && spatial).then(|| f.read_variable_as_f64(&p).ok().map(|a| a.iter().copied().collect())).flatten()?;
+        Some((values, matches!(v.dtype(), NcType::Float), is_longitude(v)))
+    };
+    let (xs, ys) = if nd >= 2 { (coord(&dims[x_dim].name), coord(&dims[y_dim].name)) } else { (None, None) };
+    let grid_mapping =
+        attr_str(var, "grid_mapping").and_then(|g| var_ref.lookup(g.split_whitespace().next().unwrap_or_default())).map(|(_, v)| v);
+    let projected = grid_mapping.and_then(|g| attr_str(g, "grid_mapping_name")).is_some_and(|n| n != "latitude_longitude");
+    let xs = xs.map(|(mut x, float, longitude)| {
+        if longitude {
+            unwrap_longitudes(&mut x);
+        }
+        (x, float)
+    });
+    let ys = ys.map(|(y, float, _)| (y, float));
+    let mut gt = None;
+    let mut south_up = false;
+    if let (Some((x, x_float)), Some((y, y_float))) = (&xs, &ys)
+        && cols > 1
+        && rows > 1
+        && evenly_spaced(x, *x_float, false)
+        && evenly_spaced(y, *y_float, !projected)
+    {
+        let dx = (x[cols - 1] - x[0]) / (cols - 1) as f64;
+        let dy = (y[rows - 1] - y[0]) / (rows - 1) as f64;
+        south_up = dy > 0.0;
+        let top = if south_up { y[rows - 1] + dy / 2.0 } else { y[0] - dy / 2.0 };
+        gt = Some([x[0] - dx / 2.0, dx, 0.0, top, 0.0, -dy.abs()]);
+    }
+    let from_coordinates = gt.is_some();
+    // GDAL 3.13 also reads the grid mapping's `GeoTransform` when the coordinates give one: an
+    // agreeing attribute (made north-up) is kept, and the row order of an axis-aligned grid is
+    // then that of a file written by GDAL 1.9 or later (south-up) or not (north-up); a
+    // disagreeing one is ignored, with a warning (`netCDFDataset::SetProjectionFromVar`).
+    if let Some(coordinate_gt) = gt
+        && crate::ops::warp::KernelVersion::configured() == crate::ops::warp::KernelVersion::Gdal313
+        && let Some(mut attribute) = grid_mapping.and_then(|g| attr_str(g, "GeoTransform")).and_then(|s| {
+            let v: Vec<f64> = s.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            <[f64; 6]>::try_from(v).ok().filter(|g| g.iter().all(|x| x.is_finite()))
+        })
+    {
+        let axis_aligned = |g: &[f64; 6]| g[2] == 0.0 && g[4] == 0.0;
+        if attribute[5] > 0.0 && axis_aligned(&attribute) {
+            attribute[3] += rows as f64 * attribute[5];
+            attribute[5] = -attribute[5];
+        }
+        // Relative to each attribute element, as GDAL compares them (a zero is compared exactly).
+        let max_error = coordinate_gt
+            .iter()
+            .zip(&attribute)
+            .filter_map(|(c, a)| {
+                let e = (c - a).abs();
+                (e > (a * 1e-6).abs()).then_some(e)
+            })
+            .fold(0.0, f64::max);
+        if max_error > 0.0 {
+            crate::warnings::warn(format!(
+                "GeoTransform read from attribute of {} variable differs from value calculated from dimension variables (max diff = {max_error}). Using value calculated from dimension variables.",
+                attr_str(var, "grid_mapping").unwrap_or_default()
+            ));
+        } else {
+            if axis_aligned(&attribute) {
+                let gdal_cf = f.global_attributes().is_ok_and(|a| {
+                    a.iter().any(|a| a.name == "GDAL" && a.value.as_string().is_some_and(|v| gdal_attribute_marks_cf_netcdf(&v)))
+                });
+                south_up = gdal_cf;
+            }
+            gt = Some(attribute);
+        }
+    }
+    if gt.is_none() {
+        gt = grid_mapping.and_then(|g| attr_str(g, "GeoTransform")).and_then(|s| {
+            let v: Vec<f64> = s.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            <[f64; 6]>::try_from(v).ok()
+        });
+        // Without georeferencing, GDAL reads rows bottom-up (netCDF's convention).
+        if gt.is_none() && !from_coordinates && rows > 1 {
+            south_up = true;
+        }
+    }
+    // GDAL takes the CRS from the grid mapping only: longitude and latitude axes alone leave the
+    // raster without one.
+    let crs = grid_mapping.and_then(grid_mapping_crs);
+    // Geolocation arrays: the CF `coordinates` (or 2D `lon` and `lat` on the variable's
+    // dimensions), NASA's ocean color and EMIT layouts, or irregular longitude and latitude axes.
+    let file = path.display().to_string();
+    let mut geolocation = None;
+    if nd >= 2 {
+        match cf_geolocation(f, var_ref, var) {
+            Some((x, y)) => {
+                // The geotransform of coordinate axes that are not these arrays goes, unless the
+                // CRS is known.
+                let axes_are_arrays =
+                    Some(&x) == var_ref.full_name(&dims[x_dim].name).as_ref() && Some(&y) == var_ref.full_name(&dims[y_dim].name).as_ref();
+                if !axes_are_arrays && crs.is_none() && from_coordinates {
+                    gt = None;
+                }
+                geolocation = Some((x, y));
+            }
+            None if gt.is_none() => {
+                let axis = |d: &str, test: fn(&NcVariable) -> bool| var_ref.lookup(d).is_some_and(|(_, v)| v.ndim() == 1 && test(v));
+                // By the axes' names from the root, which may be in the variable's group.
+                if axis(&dims[x_dim].name, is_longitude)
+                    && axis(&dims[y_dim].name, is_latitude)
+                    && let (Some(x), Some(y)) = (var_ref.full_name(&dims[x_dim].name), var_ref.full_name(&dims[y_dim].name))
+                {
+                    geolocation = Some((x, y));
+                }
+            }
+            None => {}
+        }
+    }
+    let mut nodata = attr_f64(var, "_FillValue").or_else(|| attr_f64(var, "missing_value"));
+    // Without one, netCDF's default fill value of the type (not for bytes), as GDAL reports it.
+    // netCDF-4 variables written without fill values (`_NoFill`): HDF5 datasets whose fill value
+    // is undefined, as the netCDF library reads them.
+    // Looked for only without a fill value attribute: netCDF-4 files are opened again for it.
+    let no_fill = || {
+        attr_str(var, "_NoFill").is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            || (!matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5)
+                && super::hdf5::open_file(path)
+                    .ok()
+                    .and_then(|h| h.dataset(&format!("/{}", var_ref.read_path())).ok())
+                    .is_some_and(|d| d.fill_value().is_none_or(|fv| !fv.defined)))
+    };
+    if nodata.is_none() && !unsigned && complex.is_none() && !no_fill() {
+        nodata = match var.dtype() {
+            NcType::Short => Some(-32767.0),
+            NcType::Int => Some(-2147483647.0),
+            NcType::Float => Some(9.969_209_968_386_869e36),
+            NcType::Double => Some(9.969_209_968_386_869e36),
+            NcType::UShort => Some(65535.0),
+            NcType::UInt => Some(4294967295.0),
+            NcType::Int64 => Some(-9223372036854775806.0),
+            NcType::UInt64 => Some(18446744073709551614.0),
+            _ => None,
+        };
+    }
+    // A signed type read as unsigned keeps its fill value's bits.
+    if unsigned {
+        nodata = nodata.map(|nd| as_unsigned(nd, var.dtype()));
+    }
+    if complex.is_some() {
+        nodata = None;
+    }
+    // Values outside the variable's valid range are nodata, as GDAL reads them.
+    let mut data = data;
+    if let (Some(nd), None) = (nodata, complex) {
+        let range = match attr(var, "valid_range").and_then(|v| v.as_f64_vec()) {
+            Some(r) if r.len() == 2 => Some((r[0], r[1])),
+            _ => match (attr_f64(var, "valid_min"), attr_f64(var, "valid_max")) {
+                (None, None) => None,
+                (lo, hi) => Some((lo.unwrap_or(f64::NEG_INFINITY), hi.unwrap_or(f64::INFINITY))),
+            },
+        };
+        if let Some((lo, hi)) = range {
+            // The range is in the variable's type: unsigned too when `_Unsigned`, as GDAL reads it.
+            let (lo, hi) = if unsigned { (as_unsigned(lo, var.dtype()), as_unsigned(hi, var.dtype())) } else { (lo, hi) };
+            // GDAL ignores an inverted range.
+            if lo <= hi {
+                mask_outside(&mut data, lo, hi, nd);
+            }
+        }
+    }
+    let mut raster =
+        common::make_raster(cols, rows, raster_bands, data, gt.unwrap_or(common::NO_GEOTRANSFORM), crs.unwrap_or_default(), nodata)?;
+    if south_up {
+        flip(&mut raster);
+    }
+    for a in f.global_attributes().map_err(|e| err(path, e))? {
+        raster.metadata.push((format!("NC_GLOBAL#{}", a.name), attr_text(a)));
+    }
+    // A file of several variables opened without naming one is GDAL's container: its own
+    // metadata only (the global attributes and the subdatasets), not the variable's.
+    let container = variable.is_none() && candidates.len() > 1;
+    if !container {
+        gdal_variable_metadata(f, var_ref, (y_dim, x_dim), interleaved || complex.is_some(), &mut raster.metadata);
+    } else {
+        for (i, (n, d)) in subdatasets(&vars, &path.display().to_string()).into_iter().enumerate() {
+            raster.metadata.push((format!("SUBDATASET_{}_NAME", i + 1), n));
+            raster.metadata.push((format!("SUBDATASET_{}_DESC", i + 1), d));
+        }
+    }
+    let mut out = RasterDataset::with_driver(raster, RasterDriver::NetCDF, nodata.is_some());
+    out.complex = complex.is_some();
+    // The arrays' CRS: the geographic CRS of the raster's (WGS 84 without one), as GDAL.
+    let geographic = out.crs().geographic_wkt();
+    out.geolocation = geolocation.map(|(x, y)| crate::Geolocation {
+        srs: geographic.unwrap_or_else(|| common::WGS84_LAT_LONG_WKT.to_string()),
+        x_dataset: format!("NETCDF:\"{file}\":{x}"),
+        x_band: 1,
+        y_dataset: format!("NETCDF:\"{file}\":{y}"),
+        y_band: 1,
+        pixel_offset: 0.0,
+        pixel_step: 1.0,
+        line_offset: 0.0,
+        line_step: 1.0,
+        pixel_center: true,
+    });
+    Ok(out)
+}
+
+/// Whether a variable is laid out as EMIT's radiance and reflectance, `(downtrack, crosstrack,
+/// bands)`: three dimensions, the last named `bands` or `band` (exactly), which GDAL's netCDF driver
+/// reads as the bands, the first two as the rows and columns.
+fn trailing_bands(v: &NcVariable) -> bool {
+    let dims = v.dimensions();
+    dims.len() == 3 && matches!(dims[2].name.as_str(), "bands" | "band")
+}
+
+/// Whether a variable holds longitudes, as GDAL's `NCDFIsVarLongitude()` decides for an existing
+/// variable: by its units, standard name, axis or long name, not with units `m` or `1`.
+fn is_longitude(v: &NcVariable) -> bool {
+    is_axis(v, &["degrees_east", "degree_east", "degrees_E"], "longitude", "X")
+}
+
+/// Whether a variable holds latitudes (`NCDFIsVarLatitude()`).
+fn is_latitude(v: &NcVariable) -> bool {
+    is_axis(v, &["degrees_north", "degree_north", "degrees_N"], "latitude", "Y")
+}
+
+fn is_axis(v: &NcVariable, units: &[&str], name: &str, axis: &str) -> bool {
+    let get = |k: &str| attr_str(v, k).map(|s| s.trim_end_matches('\0').to_string());
+    let is = |k: &str, values: &[&str]| get(k).is_some_and(|s| values.iter().any(|x| s.eq_ignore_ascii_case(x)));
+    let found = is("units", units) || is("standard_name", &[name]) || is("axis", &[axis]) || is("long_name", &[name]);
+    found && !is("units", &["m", "1"])
+}
+
+/// The geolocation arrays of a variable, as GDAL's netCDF driver finds them
+/// (`ProcessCFGeolocation()`): the longitude and latitude variables its CF `coordinates`
+/// attribute names (or 2D `lon` and `lat` variables on its last two dimensions), else NASA's
+/// ocean color layout (`navigation_data`) and EMIT's (`location`, for 2-D variables and those of a
+/// trailing `bands` dimension). Their full names.
+fn cf_geolocation(f: &NcFile, var_ref: &VarRef, var: &NcVariable) -> Option<(String, String)> {
+    let dims = var.dimensions();
+    let nd = dims.len();
+    let same_dims = |a: &[netcdf_reader::NcDimension], b: &[netcdf_reader::NcDimension]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.name == y.name && x.size == y.size)
+    };
+    let coordinates = attr_str(var, "coordinates").or_else(|| {
+        // `lon` and `lat` in the variable's own group, on its last two dimensions (so never for a
+        // variable of a trailing `bands` dimension, as in GDAL).
+        let group = var_ref.groups.last()?;
+        let lon = group.variables.iter().find(|v| v.name == "lon")?;
+        let lat = group.variables.iter().find(|v| v.name == "lat")?;
+        (lon.ndim() == 2
+            && lat.ndim() == 2
+            && same_dims(lon.dimensions(), lat.dimensions())
+            && same_dims(lon.dimensions(), &dims[nd - 2..]))
+        .then(|| "lon lat".to_string())
+    });
+    if let Some(coordinates) = coordinates {
+        let tokens: Vec<&str> = coordinates.split_whitespace().collect();
+        if tokens.len() < 2 {
+            return None;
+        }
+        let (mut x, mut y) = (None, None);
+        for t in tokens {
+            let Some((_, v)) = var_ref.lookup(t) else { continue };
+            if is_longitude(v) {
+                x = Some(t);
+            } else if is_latitude(v) {
+                y = Some(t);
+            }
+        }
+        return Some((var_ref.full_name(x?)?, var_ref.full_name(y?)?));
+    }
+    let root = f.root_group().ok()?;
+    let group_named = |name: &str| root.groups.iter().find(|g| g.name == name);
+    let pair = |g: &NcGroup, lon: &str, lat: &str| -> Option<(Vec<netcdf_reader::NcDimension>, Vec<netcdf_reader::NcDimension>)> {
+        let (lon, lat) = (g.variables.iter().find(|v| v.name == lon)?, g.variables.iter().find(|v| v.name == lat)?);
+        (lon.ndim() == 2 && lat.ndim() == 2).then(|| (lon.dimensions().to_vec(), lat.dimensions().to_vec()))
+    };
+    // NASA ocean color level 2: geophysical_data variables, navigation_data/longitude and
+    // latitude of the same sizes.
+    let in_group = var_ref.groups.last().map(|g| g.name.as_str());
+    if in_group == Some("geophysical_data")
+        && nd == 2
+        && let Some(nav) = group_named("navigation_data")
+        && let Some((lon, lat)) = pair(nav, "longitude", "latitude")
+        && lon.iter().map(|d| &d.name).eq(lat.iter().map(|d| &d.name))
+        && lon.iter().map(|d| d.size).eq(dims.iter().map(|d| d.size))
+    {
+        return Some(("/navigation_data/longitude".into(), "/navigation_data/latitude".into()));
+    }
+    // EMIT: location/lon and lat on the variable's first two dimensions (its rows and columns),
+    // by name.
+    if (nd == 2 || trailing_bands(var))
+        && let Some(loc) = group_named("location")
+        && let Some((lon, lat)) = pair(loc, "lon", "lat")
+        && same_dims(&lon, &lat)
+        && same_dims(&lon, &dims[..2])
+    {
+        return Some(("/location/lon".into(), "/location/lat".into()));
+    }
+    None
+}
+
+/// The type of the parts of a complex variable, as GDAL's netCDF driver reads compounds: two
+/// members of the same type, `short`, `int`, `float` or `double`, one after the other.
+fn complex_part(t: &NcType) -> Option<wbraster::DataType> {
+    let NcType::Compound { size, fields } = t else { return None };
+    let [first, second] = fields.as_slice() else { return None };
+    if second.dtype != first.dtype {
+        return None;
+    }
+    let part = match first.dtype {
+        NcType::Short => wbraster::DataType::I16,
+        NcType::Int => wbraster::DataType::I32,
+        NcType::Float => wbraster::DataType::F32,
+        NcType::Double => wbraster::DataType::F64,
+        _ => return None,
+    };
+    (first.offset == 0 && second.offset as usize == part.size_bytes() && *size as usize == 2 * part.size_bytes()).then_some(part)
+}
+
+/// Splits complex elements (real then imaginary part, native byte order), band by band or
+/// pixel-interleaved (`interleaved`), into a real and an imaginary band per band.
+fn complex_bands(raw: &[u8], part: wbraster::DataType, plane: usize, bands: usize, interleaved: bool) -> Result<RasterData> {
+    let size = part.size_bytes();
+    if raw.len() < plane * bands * 2 * size {
+        return Err(Error::InvalidData("complex variable shorter than its dimensions".into()));
+    }
+    let mut parts = Vec::with_capacity(plane * bands * 2 * size);
+    for b in 0..bands {
+        for offset in [0, size] {
+            for i in 0..plane {
+                let element = if interleaved { i * bands + b } else { b * plane + i };
+                let at = element * 2 * size + offset;
+                parts.extend_from_slice(&raw[at..at + size]);
+            }
+        }
+    }
+    let layout = common::Layout {
+        cols: plane,
+        rows: 1,
+        bands: bands * 2,
+        data_type: part,
+        little_endian: cfg!(target_endian = "little"),
+        interleave: common::Interleave::Bsq,
+        offset: 0,
+        bottom_up: false,
+    };
+    common::decode(&parts, &layout)
+}
+
+/// Whether a coordinate variable is a spatial axis as GDAL decides it (`NCDFIsVarLongitude()`,
+/// `NCDFIsVarLatitude()`, `NCDFIsVarProjectionX()`, `NCDFIsVarProjectionY()`): by its units,
+/// standard name, axis or long name (not with units `1`, nor `m` for geographic ones), or by its
+/// name (`lon`, `longitude`, `lat`, `latitude`).
+fn is_spatial_axis(v: &NcVariable) -> bool {
+    let get = |k: &str| attr_str(v, k).map(|s| s.trim_end_matches('\0').to_string());
+    let is = |k: &str, values: &[&str]| get(k).is_some_and(|s| values.iter().any(|x| s.eq_ignore_ascii_case(x)));
+    let units = get("units");
+    let unit_is = |u: &str| units.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(u));
+    let geographic = |degrees: &[&str], name: &str, axis: &str| {
+        (is("units", degrees) || is("standard_name", &[name]) || is("axis", &[axis]) || is("long_name", &[name]))
+            && !unit_is("m")
+            && !unit_is("1")
+    };
+    let projected = |std: &str, axis: &str, grid: &str| is("standard_name", &[std, grid]) || is("axis", &[axis]);
+    geographic(&["degrees_east", "degree_east", "degrees_E"], "longitude", "X")
+        || geographic(&["degrees_north", "degree_north", "degrees_N"], "latitude", "Y")
+        || ((projected("projection_x_coordinate", "X", "grid_longitude") || projected("projection_y_coordinate", "Y", "grid_latitude"))
+            && !unit_is("1"))
+        || ["lon", "longitude", "lat", "latitude"].iter().any(|n| v.name.eq_ignore_ascii_case(n))
+}
+
+/// Whether coordinates are evenly spaced, as GDAL checks them: the first, middle and last steps
+/// equal within 0.05 % (0.2 % for floats); for latitudes (`lenient`), within 0.1 degree.
+fn evenly_spaced(v: &[f64], float: bool, lenient: bool) -> bool {
+    let n = v.len();
+    if n < 2 {
+        return false;
+    }
+    if n == 2 {
+        return true;
+    }
+    let (begin, middle, last) = (v[1] - v[0], v[n / 2 + 1] - v[n / 2], v[n - 1] - v[n - 2]);
+    let eps = if float { 0.002 } else { 0.0005 } * begin.abs().max(middle.abs()).max(last.abs());
+    let below = |a: f64, b: f64, e: f64| (a - b).abs() <= e;
+    (below(begin, last, eps) && below(begin, middle, eps) && below(middle, last, eps))
+        || (lenient && below(begin, last, 0.1) && below(begin, middle, 0.1) && below(middle, last, 0.1))
+}
+
+/// Longitudes as GDAL reads them: ]180, 540] shifted to ]-180, 180], and a single wrap around
+/// the antimeridian (west east of east) undone.
+fn unwrap_longitudes(x: &mut [f64]) {
+    let n = x.len();
+    if n < 2 {
+        return;
+    }
+    if x[0].min(x[n - 1]) > 180.0 && x[0].max(x[n - 1]) <= 540.0 {
+        x.iter_mut().for_each(|v| *v -= 360.0);
+    }
+    if n > 2 && x[0] >= x[n - 1] && x.windows(2).filter(|w| w[1] < w[0]).count() == 1 {
+        let last = x[n - 1];
+        x.iter_mut().filter(|v| **v > last).for_each(|v| *v -= 360.0);
+    }
+}
+
+/// Reverses the row order of every band.
+fn flip(r: &mut wbraster::Raster) {
+    let (cols, rows) = (r.cols, r.rows);
+    macro_rules! go {
+        ($v:expr) => {
+            if cols > 0 && rows > 0 {
+                for band in $v.chunks_exact_mut(cols * rows) {
+                    for row in 0..rows / 2 {
+                        let (a, b) = band.split_at_mut((rows - 1 - row) * cols);
+                        a[row * cols..(row + 1) * cols].swap_with_slice(&mut b[..cols]);
+                    }
+                }
+            }
+        };
+    }
+    match &mut r.data {
+        RasterData::U8(v) => go!(v),
+        RasterData::I8(v) => go!(v),
+        RasterData::U16(v) => go!(v),
+        RasterData::I16(v) => go!(v),
+        RasterData::U32(v) => go!(v),
+        RasterData::I32(v) => go!(v),
+        RasterData::U64(v) => go!(v),
+        RasterData::I64(v) => go!(v),
+        RasterData::F32(v) => go!(v),
+        RasterData::F64(v) => go!(v),
+    }
+}
+
+/// The CRS of a CF grid mapping variable: its WKT (as GDAL writes it), or its CF parameters.
+fn grid_mapping_crs(g: &NcVariable) -> Option<CrsInfo> {
+    super::cf::cf_crs(|k| attr_str(g, k), |k| attr(g, k).and_then(NcAttrValue::as_f64_vec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Explicit selection does not reopen HDF5 (or clone a byte-backed file); an unavailable
+    /// auxiliary header on a listing retains the netCDF reader's order rather than guessing.
+    #[test]
+    fn explicit_selection_skips_auxiliary_order_reads_and_unavailable_headers_keep_reader_order() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/netcdf_order/definition_order.nc");
+        let bytes = std::fs::read(&path).unwrap();
+        let file = NcFile::from_bytes(&bytes).unwrap();
+        let opens = std::cell::Cell::new(0);
+        let unavailable = || {
+            opens.set(opens.get() + 1);
+            None
+        };
+        let selected = read_file(&file, &path, &unavailable, Some("zulu")).unwrap();
+        assert_eq!(selected.raster.data.to_f64_vec(), [2.0, 3.0, 0.0, 1.0]);
+        assert_eq!(opens.get(), 0, "explicit selection must not open the auxiliary reader");
+        let vars = all_variables(&file, &path, &unavailable, true).unwrap();
+        assert_eq!(opens.get(), 1, "a listing attempts at most one auxiliary open");
+        let root = file.root_group().unwrap();
+        let expected: Vec<_> = root.variables.iter().map(|v| v.name.as_str()).collect();
+        let actual: Vec<_> = vars[..expected.len()].iter().map(|v| v.full.as_str()).collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn formats_numbers_as_c_does() {
+        assert_eq!(format_g(f64::from(0.01f32), 8), "0.0099999998");
+        assert_eq!(format_g(0.01, 16), "0.01");
+        assert_eq!(format_g(-9999.0, 8), "-9999");
+        assert_eq!(format_g(1e20, 8), "1e+20");
+        assert_eq!(format_g(1.5e-5, 8), "1.5e-05");
+        assert_eq!(format_g(123456789.0, 8), "1.2345679e+08");
+        assert_eq!(format_g(f64::NAN, 8), "nan");
+        assert_eq!(format_g(0.0, 8), "0");
+    }
+
+    #[test]
+    fn masks_values_outside_the_valid_range() {
+        let mut d = RasterData::I16(vec![-9997, 0, 255, 300, -9999]);
+        mask_outside(&mut d, 0.0, 255.0, -9999.0);
+        assert_eq!(d.to_f64_vec(), vec![-9999.0, 0.0, 255.0, -9999.0, -9999.0]);
+    }
+
+    #[test]
+    fn reads_signed_values_as_unsigned() {
+        // GOES ABI L2: Short `_Unsigned`, `_FillValue = -1`, `valid_range = [9200, -9536]`.
+        assert_eq!(as_unsigned(-1.0, &NcType::Short), 65535.0);
+        assert_eq!(as_unsigned(-9536.0, &NcType::Short), 56000.0);
+        assert_eq!(as_unsigned(9200.0, &NcType::Short), 9200.0);
+        assert_eq!(as_unsigned(-1.0, &NcType::Byte), 255.0);
+        assert_eq!(as_unsigned(-1.0, &NcType::Int), 4294967295.0);
+        // `_Unsigned` is ignored on `Int64`.
+        assert_eq!(as_unsigned(-1.0, &NcType::Int64), -1.0);
+        assert_eq!(as_unsigned(-1.0, &NcType::Float), -1.0);
+        assert_eq!(as_unsigned(f64::NEG_INFINITY, &NcType::Short), f64::NEG_INFINITY);
+        let mut d = RasterData::U16(vec![9199, 9200, 32197, 56000, 56001, 65535]);
+        mask_outside(&mut d, as_unsigned(9200.0, &NcType::Short), as_unsigned(-9536.0, &NcType::Short), 65535.0);
+        assert_eq!(d.to_f64_vec(), vec![65535.0, 9200.0, 32197.0, 56000.0, 65535.0, 65535.0]);
+    }
+
+    #[test]
+    fn parses_subdataset_names() {
+        assert_eq!(parse_subdataset("NETCDF:\"/data/a b.nc\":u_wind"), Some(("/data/a b.nc".into(), "u_wind".into())));
+        assert_eq!(parse_subdataset("netcdf:wind.nc:v"), Some(("wind.nc".into(), "v".into())));
+        assert_eq!(parse_subdataset("wind.nc"), None);
+    }
+
+    #[test]
+    fn complex_compounds_have_two_parts_of_one_type() {
+        let field = |name: &str, offset: u64, dtype: NcType| netcdf_reader::NcCompoundField { name: name.into(), offset, dtype };
+        let compound = |size: u32, fields| NcType::Compound { size, fields };
+        let ok = compound(8, vec![field("r", 0, NcType::Float), field("i", 4, NcType::Float)]);
+        assert_eq!(complex_part(&ok), Some(wbraster::DataType::F32));
+        // The second part of another type, or not right after the first.
+        assert_eq!(complex_part(&compound(8, vec![field("r", 0, NcType::Float), field("i", 4, NcType::Int)])), None);
+        assert_eq!(complex_part(&compound(16, vec![field("r", 0, NcType::Float), field("i", 8, NcType::Float)])), None);
+    }
+
+    #[test]
+    fn gdal_attribute_marks_cf_netcdf_from_the_cf_driver_on() {
+        for (version, cf) in [
+            ("GDAL 3.12.1, released 2025/12/22", true),
+            ("GDAL 1.9.0, released 2011/12/29", true),
+            ("GDAL 1.10.1, released 2013/08/26", true),
+            ("GDAL 1.9dev, released 2011/01/18", true),
+            ("GDAL 2.0dev, released 2011/12/29", true),
+            ("GDAL 1.8.1 ", false),
+            ("GDAL 1.8dev", false),
+            ("gdal 3.13.3", true),
+            ("terrio 0.7", false),
+            ("", false),
+        ] {
+            assert_eq!(gdal_attribute_marks_cf_netcdf(version), cf, "{version}");
+        }
+    }
+}
