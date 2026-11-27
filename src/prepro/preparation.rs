@@ -24,6 +24,33 @@ use std::{
     thread,
 };
 
+fn encoding_plan(
+    grid: &Grid,
+    available: usize,
+    workers: usize,
+    io_slots: usize,
+    jobs: usize,
+) -> Result<(usize, usize)> {
+    let slab_bytes = grid
+        .width
+        .checked_mul(grid.height.min(BLOCK))
+        .and_then(|n| n.checked_mul(5))
+        .context("COG slab allocation overflow")?;
+    let encoder_bytes = slab_bytes.saturating_mul(12).saturating_add(16 * MIB);
+    ensure!(
+        encoder_bytes <= available,
+        "One COG encoder requires about {} MiB of available working memory; increase --memory-limit-mb",
+        encoder_bytes.div_ceil(MIB)
+    );
+    let concurrent = workers
+        .min(io_slots)
+        .min(jobs)
+        .min(available / encoder_bytes)
+        .max(1);
+    // Codec workers plus I/O coordinators retain the previous workers+caller ceiling.
+    Ok((concurrent, workers.saturating_sub(concurrent - 1).max(1)))
+}
+
 const GEOMETRY_CACHE_BYTES: usize = 8 * MIB;
 const COLLISION_CELLS: usize = 256;
 
@@ -983,6 +1010,8 @@ pub fn prepare_dataset_with_progress(
     let collision_workspace = available / workers - worker_base;
     let geometry_cache = Mutex::new(GeometryCache::new(geometry_cache_bytes));
 
+    let (concurrent, codec_workers) =
+        encoding_plan(&grid, available, workers, spec.io_slots, sources.len() + 2)?;
     fs::create_dir_all(&spec.output_dir)?;
     spec.output_dir = fs::canonicalize(&spec.output_dir)?;
     let staging = tempfile::tempdir_in(&spec.output_dir)?;
@@ -1267,19 +1296,6 @@ pub fn prepare_dataset_with_progress(
             false,
         ),
     ]);
-    let slab_bytes = grid
-        .width
-        .checked_mul(grid.height.min(BLOCK))
-        .and_then(|n| n.checked_mul(5))
-        .context("COG slab allocation overflow")?;
-    let encoder_bytes = slab_bytes.saturating_mul(12).saturating_add(32 * MIB);
-    let concurrent = workers
-        .min(spec.io_slots)
-        .min(jobs.len())
-        .min((available / encoder_bytes).max(1))
-        .max(1);
-    // Keep codec workers plus I/O coordinators within the previous workers+caller ceiling.
-    let codec_workers = workers.saturating_sub(concurrent - 1).max(1);
     let context = terrio::ExecutionContext::new(codec_workers)?;
     for batch in jobs.chunks(concurrent) {
         thread::scope(|scope| -> Result<()> {
@@ -1419,6 +1435,20 @@ mod tests {
             bounds: [e.MinX, e.MinY, e.MaxX, e.MaxY],
             downstream,
         })
+    }
+
+    #[test]
+    fn cog_admission_rejects_an_unaffordable_single_encoder() -> Result<()> {
+        let grid = test_grid(17107, 9905)?;
+        assert!(
+            encoding_plan(&grid, 32 * MIB, 4, 2, 4)
+                .unwrap_err()
+                .to_string()
+                .contains("One COG encoder requires")
+        );
+        assert_eq!(encoding_plan(&grid, 4 * 1024 * MIB, 4, 2, 4)?, (2, 3));
+        assert_eq!(encoding_plan(&grid, 4 * 1024 * MIB, 1, 2, 4)?, (1, 1));
+        Ok(())
     }
 
     #[test]
