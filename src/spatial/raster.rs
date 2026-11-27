@@ -299,7 +299,9 @@ impl Raster {
         );
         let text_path = path.to_str().context("Raster path is not UTF-8")?;
         let reader = terrio::with_serial(|| terrio::open_raster_lazy(text_path))?;
-        let header = reader.header();
+        let mut header = reader.header();
+        // Preserve source corner coordinates without a ymin/height round trip.
+        header.affine = Some(reader.geo_transform());
         let block = reader.block_size().unwrap_or((reader.width(), 1));
         let mut file = File::open(path)?;
         let mut prefix = vec![0; 1024.min(file.metadata()?.len() as usize)];
@@ -441,6 +443,7 @@ impl Raster {
     pub fn set_geo_transform(&self, t: &[f64; 6]) -> Result<()> {
         let mut s = self.state.lock().unwrap();
         s.header.set_geo_transform(*t);
+        s.header.affine = Some(*t);
         s.dirty = true;
         s.cog = false;
         Ok(())

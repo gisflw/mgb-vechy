@@ -385,3 +385,29 @@ fn rasterization_matches_native_pixel_ties_holes_and_clipped_stripes() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn north_up_transforms_preserve_original_origin_bits() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let transform = [
+        -54.5505549542716,
+        0.00026949458523585647,
+        0.,
+        -28.13792964447578,
+        0.,
+        -0.00026949458523585647,
+    ];
+    let mut source = DriverManager::get_driver_by_name("GTiff")?.create_with_band_type::<f32, _>(
+        temp.path().join("origin.tif"),
+        2,
+        9905,
+        1,
+    )?;
+    source.set_geo_transform(&transform)?;
+    source.set_spatial_ref(&SpatialRef::from_epsg(4326)?)?;
+    assert_eq!(source.geo_transform()?, transform);
+    source.flush_cache()?;
+    let reopened = Dataset::open(temp.path().join("origin.tif"))?;
+    assert_eq!(reopened.geo_transform()?, transform);
+    Ok(())
+}

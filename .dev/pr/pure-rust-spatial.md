@@ -72,3 +72,19 @@ and logical sparse staging tiles now pass all-target checks and native TDXHydro
 ROI/preparation comparisons. Sparse staging reduces physical output writes by
 about one third, but targeted timing still fails. Direct profiling is next;
 these measurements do not constitute performance acceptance.
+
+Direct profiling found full polygon relationships dominated TDXHydro validity
+(1.3 seconds versus 0.19 for ring validation). Boundary summaries now use the
+same robust intersections and exact single-point contacts to select containment
+probes, retaining full DE-9IM for crossings, arcs, multiple contacts, or numeric
+ambiguity. Connected-interior contact graphs remain. Independent review found
+no counterexample with valid simple rings and holes; captured TDX ROI/sample
+products and all-target checks pass. Three paired TDX timings pass at
+0.973/1.075/1.027 for ROI/prepare/sample, and HydroSHEDS ROI passes at 1.059.
+
+HydroSHEDS preparation exposed a one-ULP north-up origin reconstruction shift.
+The adapter now preserves original affine bits when opening and setting grids,
+with an exact round-trip test. Its four prepared products pass the native
+comparator with PAM disabled. Formatting, Clippy, and all-target tests pass.
+Final all-network five-pair qualification, full serial/multiple-worker pipeline
+checks, and the final dependency audit remain outstanding.

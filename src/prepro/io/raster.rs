@@ -153,11 +153,20 @@ pub(crate) fn validate_raster(
 ) -> Result<()> {
     let band = source.rasterband(1)?;
     ensure!(
-        source.raster_count() == 1
-            && source.raster_size() == (grid.width, grid.height)
-            && source.geo_transform()? == grid.transform
-            && source.spatial_ref()? == spatial_ref(&grid.wkt)?,
-        "Raster grid/CRS mismatch: {}",
+        source.raster_count() == 1 && source.raster_size() == (grid.width, grid.height),
+        "Raster grid/CRS mismatch (dimensions): {}",
+        path.display()
+    );
+    let actual_transform = source.geo_transform()?;
+    ensure!(
+        actual_transform == grid.transform,
+        "Raster grid/CRS mismatch (transform {actual_transform:?}, expected {:?}): {}",
+        grid.transform,
+        path.display()
+    );
+    ensure!(
+        source.spatial_ref()? == spatial_ref(&grid.wkt)?,
+        "Raster grid/CRS mismatch (CRS): {}",
         path.display()
     );
     ensure!(

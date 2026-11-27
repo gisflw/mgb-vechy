@@ -559,7 +559,9 @@ fn valid_polygon(p: &geo::Polygon<f64>) -> bool {
         return true;
     }
     let outer = geo::Polygon::new(p.exterior().clone(), vec![]);
-    let outer = PreparedGeometry::from(&outer);
+    let outer_boundary = boundary_index(&outer);
+    let outer_points = OnceLock::new();
+    let prepared_outer = OnceLock::new();
     let holes: Vec<_> = p
         .interiors()
         .iter()
@@ -568,23 +570,64 @@ fn valid_polygon(p: &geo::Polygon<f64>) -> bool {
     let index = polygon_index(&holes);
     let mut contacts = HashMap::default();
     for (i, hole) in holes.iter().enumerate() {
-        let relation = outer.relate(hole);
-        if !relation.is_contains()
-            || relation.get(CoordPos::OnBoundary, CoordPos::OnBoundary)
-                == Dimensions::OneDimensional
-        {
-            return false;
+        match boundary_relation(&outer_boundary, hole) {
+            BoundaryRelation::Simple(contact) => {
+                let point = probe(hole, contact);
+                let contains = if p.interiors().len() < 4 {
+                    outer.contains(&point)
+                } else {
+                    outer_points
+                        .get_or_init(|| {
+                            geo::indexed::IntervalTreeMultiPolygon::new(&geo::MultiPolygon(vec![
+                                outer.clone(),
+                            ]))
+                        })
+                        .contains(&point)
+                };
+                if !contains {
+                    return false;
+                }
+                if let Some(point) = contact {
+                    record_contact(point, 0, i + 1, &mut contacts);
+                }
+            }
+            BoundaryRelation::Complex => {
+                let relation = {
+                    prepared_outer
+                        .get_or_init(|| PreparedGeometry::from(&outer))
+                        .relate(hole)
+                };
+                if !relation.is_contains()
+                    || relation.get(CoordPos::OnBoundary, CoordPos::OnBoundary)
+                        == Dimensions::OneDimensional
+                {
+                    return false;
+                }
+                if relation.get(CoordPos::OnBoundary, CoordPos::OnBoundary)
+                    == Dimensions::ZeroDimensional
+                {
+                    ring_contacts(&outer_boundary, hole.exterior(), 0, i + 1, &mut contacts);
+                }
+            }
         }
-        if relation.get(CoordPos::OnBoundary, CoordPos::OnBoundary) == Dimensions::ZeroDimensional {
-            ring_contacts(p.exterior(), hole.exterior(), 0, i + 1, &mut contacts);
-        }
+        let hole_boundary = OnceLock::new();
         for hit in index.locate_in_envelope_intersecting(polygon_bounds(hole)) {
             let j = hit.value;
             if j <= i {
                 continue;
             }
             let other = &holes[j];
-            let relation = hole.relate(other);
+            let boundary = hole_boundary.get_or_init(|| boundary_index(hole));
+            if let BoundaryRelation::Simple(contact) = boundary_relation(boundary, other) {
+                if hole.contains(&probe(other, contact)) || other.contains(&probe(hole, contact)) {
+                    return false;
+                }
+                if let Some(point) = contact {
+                    record_contact(point, i + 1, j + 1, &mut contacts);
+                }
+                continue;
+            }
+            let relation = { hole.relate(other) };
             if relation.get(CoordPos::Inside, CoordPos::Inside) == Dimensions::TwoDimensional
                 || relation.get(CoordPos::OnBoundary, CoordPos::OnBoundary)
                     == Dimensions::OneDimensional
@@ -594,13 +637,7 @@ fn valid_polygon(p: &geo::Polygon<f64>) -> bool {
             if relation.get(CoordPos::OnBoundary, CoordPos::OnBoundary)
                 == Dimensions::ZeroDimensional
             {
-                ring_contacts(
-                    hole.exterior(),
-                    other.exterior(),
-                    i + 1,
-                    j + 1,
-                    &mut contacts,
-                );
+                ring_contacts(boundary, other.exterior(), i + 1, j + 1, &mut contacts);
             }
         }
     }
@@ -627,21 +664,26 @@ fn valid_polygon(p: &geo::Polygon<f64>) -> bool {
     }
     true
 }
+fn record_contact(
+    point: geo::Coord<f64>,
+    ai: usize,
+    bi: usize,
+    contacts: &mut HashMap<(u64, u64), Vec<usize>>,
+) {
+    let rings = contacts.entry(key(point)).or_default();
+    for i in [ai, bi] {
+        if !rings.contains(&i) {
+            rings.push(i);
+        }
+    }
+}
 fn ring_contacts(
-    a: &geo::LineString<f64>,
+    index: &RTree<Entry<geo::Line<f64>>>,
     b: &geo::LineString<f64>,
     ai: usize,
     bi: usize,
     contacts: &mut HashMap<(u64, u64), Vec<usize>>,
 ) {
-    let index = RTree::bulk_load(
-        a.lines()
-            .map(|line| Entry {
-                bounds: line_bounds(line),
-                value: line,
-            })
-            .collect(),
-    );
     for line in b.lines() {
         for hit in index.locate_in_envelope_intersecting(line_bounds(line)) {
             add_intersections(hit.value, line, |point| {
@@ -654,6 +696,73 @@ fn ring_contacts(
             });
         }
     }
+}
+fn boundary_index(p: &geo::Polygon<f64>) -> RTree<Entry<geo::Line<f64>>> {
+    use geo::LinesIter;
+    RTree::bulk_load(
+        p.lines_iter()
+            .filter(|line| line.start != line.end)
+            .map(|line| Entry {
+                bounds: line_bounds(line),
+                value: line,
+            })
+            .collect(),
+    )
+}
+enum BoundaryRelation {
+    Simple(Option<geo::Coord<f64>>),
+    Complex,
+}
+// Disjoint simple closed boundaries, or a single exact point of contact, cannot
+// exchange inside/outside without another intersection. Keep full DE-9IM for
+// crossings, shared arcs, multiple contacts, and numerically ambiguous contacts.
+fn boundary_relation(
+    index: &RTree<Entry<geo::Line<f64>>>,
+    p: &geo::Polygon<f64>,
+) -> BoundaryRelation {
+    use geo::{
+        Kernel, LinesIter, Orientation,
+        kernels::RobustKernel,
+        line_intersection::{LineIntersection, line_intersection},
+    };
+    let mut contact = None;
+    for line in p.lines_iter() {
+        for hit in index.locate_in_envelope_intersecting(line_bounds(line)) {
+            let point = match line_intersection(hit.value, line) {
+                None => continue,
+                Some(LineIntersection::SinglePoint {
+                    intersection,
+                    is_proper: false,
+                }) => intersection,
+                Some(LineIntersection::Collinear { intersection })
+                    if intersection.start == intersection.end =>
+                {
+                    intersection.start
+                }
+                _ => return BoundaryRelation::Complex,
+            };
+            if RobustKernel::orient2d(hit.value.start, hit.value.end, point)
+                != Orientation::Collinear
+                || RobustKernel::orient2d(line.start, line.end, point) != Orientation::Collinear
+            {
+                return BoundaryRelation::Complex;
+            }
+            if contact.is_some_and(|previous| previous != point) {
+                return BoundaryRelation::Complex;
+            }
+            contact = Some(point);
+        }
+    }
+    BoundaryRelation::Simple(contact)
+}
+fn probe(p: &geo::Polygon<f64>, contact: Option<geo::Coord<f64>>) -> geo::Point<f64> {
+    p.exterior()
+        .0
+        .iter()
+        .copied()
+        .find(|point| Some(*point) != contact)
+        .expect("validated nondegenerate ring")
+        .into()
 }
 fn polygon_bounds(p: &geo::Polygon<f64>) -> AABB<[f64; 2]> {
     let bounds = p.bounding_rect().expect("validated nonempty polygon");
@@ -684,11 +793,22 @@ fn valid_geometry(g: &geo::Geometry<f64>) -> bool {
             use geo::{coordinate_position::CoordPos, dimensions::Dimensions};
             let index = polygon_index(&ps.0);
             for (i, p) in ps.0.iter().enumerate() {
+                let boundary = OnceLock::new();
                 for hit in index.locate_in_envelope_intersecting(polygon_bounds(p)) {
                     if hit.value <= i {
                         continue;
                     }
-                    let r = p.relate(&ps.0[hit.value]);
+                    let other = &ps.0[hit.value];
+                    if let BoundaryRelation::Simple(contact) =
+                        boundary_relation(boundary.get_or_init(|| boundary_index(p)), other)
+                    {
+                        if p.contains(&probe(other, contact)) || other.contains(&probe(p, contact))
+                        {
+                            return false;
+                        }
+                        continue;
+                    }
+                    let r = { p.relate(other) };
                     if r.get(CoordPos::Inside, CoordPos::Inside) == Dimensions::TwoDimensional
                         || r.get(CoordPos::OnBoundary, CoordPos::OnBoundary)
                             == Dimensions::OneDimensional
@@ -912,6 +1032,31 @@ fn union_polygons(polygons: &[&geo::Polygon<f64>]) -> Result<geo::MultiPolygon<f
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disjoint_boundaries_preserve_holes_islands_and_concave_exteriors() -> Result<()> {
+        for (wkt, valid) in [
+            (
+                "MULTIPOLYGON (((0 0,10 0,10 10,0 10,0 0),(2 2,8 2,8 8,2 8,2 2)),((3 3,4 3,4 4,3 4,3 3)))",
+                true,
+            ),
+            (
+                "MULTIPOLYGON (((0 0,10 0,10 10,0 10,0 0)),((3 3,4 3,4 4,3 4,3 3)))",
+                false,
+            ),
+            (
+                "MULTIPOLYGON (((0 0,8 0,8 2,2 2,2 8,0 8,0 0)),((4 4,6 4,6 6,4 6,4 4)))",
+                true,
+            ),
+            (
+                "POLYGON ((0 0,8 0,8 2,2 2,2 8,0 8,0 0),(4 4,6 4,6 6,4 6,4 4))",
+                false,
+            ),
+        ] {
+            assert_eq!(Geometry::new_from_wkt(wkt)?.is_valid()?, valid, "{wkt}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn indexed_validity_keeps_disjoint_parts_and_rejects_late_overlap() -> Result<()> {
         let polygons: Vec<_> = (0..100)
