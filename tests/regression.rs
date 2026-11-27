@@ -90,6 +90,12 @@ fn stage_manifests_detect_checksum_mismatch_and_unsafe_paths() {
         }
     }
     jacui::verify(temp.path()).unwrap();
+    let relocated = temp.path().join("expected/bhae/manifest-define-roi.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&relocated).unwrap()).unwrap();
+    manifest["outputs"]["data"]["path"] =
+        json!("/workspace/mgb_builder/tests/regression/jacui/input/data");
+    fs::write(&relocated, manifest.to_string()).unwrap();
+    jacui::verify(temp.path()).unwrap();
     fs::write(&file, b"abd").unwrap();
     assert!(
         jacui::verify(temp.path())

@@ -128,6 +128,13 @@ fn fixture_file(root: &Path, recorded: &Path) -> Result<PathBuf> {
         relative
     } else if let Ok(relative) = recorded.strip_prefix(default_root) {
         relative
+    } else if let Ok(relative) =
+        recorded.strip_prefix("/workspace/mgb_builder/tests/regression/jacui")
+    {
+        // The frozen capture predates the current checkout name. Only this
+        // explicit provenance root is relocatable; arbitrary absolute paths
+        // must not be interpreted as fixture-relative paths.
+        relative
     } else if recorded.is_relative() {
         recorded
     } else {
