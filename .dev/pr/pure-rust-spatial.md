@@ -88,3 +88,16 @@ with an exact round-trip test. Its four prepared products pass the native
 comparator with PAM disabled. Formatting, Clippy, and all-target tests pass.
 Final all-network five-pair qualification, full serial/multiple-worker pipeline
 checks, and the final dependency audit remain outstanding.
+
+Raster memory/performance checkpoint: encoding reuses typed staging slabs;
+sampling uses a one-eighth-budget read cache and bounded tile-row area keys
+(compensated longitude differences, validated against exact geodesic area bits).
+Three paired BHAE/TDX prepare/sample checks pass; Hydro sample now passes both
+metrics. Reusing Zrip encoder contexts was evaluated (independent byte equality
+passed) but provided no stage gain and was removed. Preparation now batches
+independent COGs through one shared pool, constrained by I/O slots, conservative
+slab memory, and the previous worker+caller CPU ceiling. Three paired Hydro
+prepare runs pass at elapsed ratio 0.912 and RSS ratio 0.783, with strict native
+comparisons. Formatting, Clippy and all-target tests pass. Every previously
+failing stage now has a passing targeted gate; the final complete matrix and
+whole-pipeline verification are next.

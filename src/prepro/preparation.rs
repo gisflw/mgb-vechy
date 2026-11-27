@@ -1227,45 +1227,89 @@ pub fn prepare_dataset_with_progress(
         })
         .collect::<Result<Vec<_>>>()?;
     cells.set_metadata_item("mini_index", &serde_json::to_string(&index)?, "")?;
-    for (source, ds) in sources.iter().zip(outputs.iter_mut()) {
+    for ds in outputs.iter_mut().chain([&mut cells, &mut streams]) {
         ds.flush_cache()?;
-        let name = format!("{}.tif", source.name);
-        io::finish_cog(
-            ds,
-            &staging.path().join(&name),
-            workers,
-            Some(if matches!(source.kind, Kind::Continuous) {
-                "BILINEAR"
-            } else {
-                "NEAREST"
-            }),
-        )?;
-        let output = Dataset::open(staging.path().join(&name))?;
-        io::validate_raster(
-            &output,
-            &staging.path().join(&name),
-            &grid,
-            match source.kind {
-                Kind::Continuous => "Float32",
-                Kind::Categorical => "Int32",
-                Kind::D8(_) => "Byte",
-            },
-            source.name == "dem",
-        )?;
     }
-    for (name, ds) in [
-        ("grid_catchments.tif", &mut cells),
-        ("grid_segments.tif", &mut streams),
-    ] {
-        ds.flush_cache()?;
-        io::finish_cog(ds, &staging.path().join(name), workers, Some("NEAREST"))?;
-        io::validate_raster(
-            &Dataset::open(staging.path().join(name))?,
-            &staging.path().join(name),
-            &grid,
+    let mut jobs: Vec<_> = sources
+        .iter()
+        .zip(&outputs)
+        .map(|(source, ds)| {
+            (
+                ds,
+                format!("{}.tif", source.name),
+                if matches!(source.kind, Kind::Continuous) {
+                    "BILINEAR"
+                } else {
+                    "NEAREST"
+                },
+                match source.kind {
+                    Kind::Continuous => "Float32",
+                    Kind::Categorical => "Int32",
+                    Kind::D8(_) => "Byte",
+                },
+                source.name == "dem",
+            )
+        })
+        .collect();
+    jobs.extend([
+        (
+            &cells,
+            "grid_catchments.tif".into(),
+            "NEAREST",
             "Int32",
             false,
-        )?;
+        ),
+        (
+            &streams,
+            "grid_segments.tif".into(),
+            "NEAREST",
+            "Int32",
+            false,
+        ),
+    ]);
+    let slab_bytes = grid
+        .width
+        .checked_mul(grid.height.min(BLOCK))
+        .and_then(|n| n.checked_mul(5))
+        .context("COG slab allocation overflow")?;
+    let encoder_bytes = slab_bytes.saturating_mul(12).saturating_add(32 * MIB);
+    let concurrent = workers
+        .min(spec.io_slots)
+        .min(jobs.len())
+        .min((available / encoder_bytes).max(1))
+        .max(1);
+    // Keep codec workers plus I/O coordinators within the previous workers+caller ceiling.
+    let codec_workers = workers.saturating_sub(concurrent - 1).max(1);
+    let context = terrio::ExecutionContext::new(codec_workers)?;
+    for batch in jobs.chunks(concurrent) {
+        thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::new();
+            for (ds, name, resampling, dtype, metres) in batch {
+                let directory = staging.path();
+                let grid = &grid;
+                let context = &context;
+                handles.push(scope.spawn(move || -> Result<()> {
+                    let path = directory.join(name);
+                    io::finish_cog_in(ds, &path, codec_workers, Some(resampling), context)?;
+                    io::validate_raster(&Dataset::open(&path)?, &path, grid, dtype, *metres)
+                }));
+            }
+            let mut error = None;
+            for handle in handles {
+                if let Err(e) = handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Preparation COG worker panicked"))
+                    .and_then(|r| r)
+                    && error.is_none()
+                {
+                    error = Some(e);
+                }
+            }
+            if let Some(error) = error {
+                return Err(error);
+            }
+            Ok(())
+        })?;
     }
     let workers_used = peak.load(Ordering::Relaxed);
     let mut product_files: Vec<(String, String)> = vec![

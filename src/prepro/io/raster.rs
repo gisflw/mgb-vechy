@@ -101,6 +101,24 @@ impl CellAreas {
     pub fn is_geographic(&self) -> bool {
         self.geographic
     }
+    /// Equal compensated longitude differences yield identical geographic cell
+    /// areas within a row. Other coordinate transformations retain direct reads.
+    pub fn row_area_key(&self, column: usize) -> Option<(u64, u64)> {
+        if !self.geographic || !self.transform.is_identity() {
+            return None;
+        }
+        let x0 = self.affine[0] + column as f64 * self.affine[1];
+        let x1 = x0 + self.affine[1];
+        if x0.abs() >= 180. || x1.abs() >= 180. {
+            return None;
+        }
+        // Error-free TwoDiff, preserving the low part used by geodesic angles.
+        let difference = x1 - x0;
+        let b_virtual = x1 - difference;
+        let a_virtual = difference + b_virtual;
+        let error = (x1 - a_virtual) + (b_virtual - x0);
+        Some((difference.to_bits(), error.to_bits()))
+    }
     pub fn area(&self, column: usize, row: usize) -> Result<f64> {
         let t = self.affine;
         let x0 = t[0] + column as f64 * t[1];
@@ -300,6 +318,30 @@ pub(crate) fn finish_cog(
     workers: usize,
     resampling: Option<&str>,
 ) -> Result<()> {
+    let options = cog_options(workers, resampling);
+    let mut output =
+        source.create_copy(&DriverManager::get_driver_by_name("COG")?, path, &options)?;
+    output.flush_cache()?;
+    Ok(())
+}
+pub(crate) fn finish_cog_in(
+    source: &Dataset,
+    path: &Path,
+    workers: usize,
+    resampling: Option<&str>,
+    context: &terrio::ExecutionContext,
+) -> Result<()> {
+    let options = cog_options(workers, resampling);
+    let mut output = source.create_copy_in(
+        &DriverManager::get_driver_by_name("COG")?,
+        path,
+        &options,
+        context,
+    )?;
+    output.flush_cache()?;
+    Ok(())
+}
+fn cog_options(workers: usize, resampling: Option<&str>) -> RasterCreationOptions {
     let mut options = vec![
         "BLOCKSIZE=512".to_owned(),
         "COMPRESS=ZSTD".to_owned(),
@@ -311,18 +353,47 @@ pub(crate) fn finish_cog(
     if let Some(resampling) = resampling {
         options.push(format!("OVERVIEW_RESAMPLING={resampling}"));
     }
-    let mut output = source.create_copy(
-        &DriverManager::get_driver_by_name("COG")?,
-        path,
-        &RasterCreationOptions::from_iter(options),
-    )?;
-    output.flush_cache()?;
-    Ok(())
+    RasterCreationOptions::from_iter(options)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn geographic_row_cache_keys_preserve_geodesic_area_bits() -> Result<()> {
+        for origin in [-179., -54.5505549542716, -0.1, 0., 31.9, 63.9, 179.] {
+            let grid = Grid {
+                transform: [
+                    origin,
+                    0.00026949458523585647,
+                    0.,
+                    -28.13792964447578,
+                    0.,
+                    -0.00026949458523585647,
+                ],
+                width: 17107,
+                height: 9905,
+                wkt: SpatialRef::from_epsg(4326)?.to_wkt()?,
+            };
+            let areas = CellAreas::new(&grid)?;
+            for row in [0, 511, 512, 9904] {
+                let mut values = std::collections::HashMap::new();
+                for column in [0, 1, 255, 511, 512, 1023, 17000] {
+                    if let Some(key) = areas.row_area_key(column) {
+                        let bits = areas.area(column, row)?.to_bits();
+                        if let Some(previous) = values.insert(key, bits) {
+                            assert_eq!(
+                                bits, previous,
+                                "origin={origin}, row={row}, column={column}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn cog_helper_preserves_gdal_default_overviews_and_supports_explicit_resampling() -> Result<()>

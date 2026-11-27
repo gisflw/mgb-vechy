@@ -494,12 +494,83 @@ impl Raster {
         }
         Ok(())
     }
+    #[cfg(target_endian = "little")]
+    fn staged_rows(
+        &self,
+        y: usize,
+        rows: usize,
+        data: &mut RasterData,
+        mask: Option<&mut Vec<u8>>,
+    ) -> Result<bool> {
+        let mut state = self.state.lock().unwrap();
+        if state.header.raster.bands != 1 || matches!(state.backing, Backing::Lazy(_)) {
+            return Ok(false);
+        }
+        let width = state.header.raster.cols;
+        let height = state.header.raster.rows;
+        let dtype = state.header.raster.data_type;
+        ensure!(data.data_type() == dtype, "Staging slab type mismatch");
+        macro_rules! fill {
+            ($values:ident) => {{
+                $values.resize(width * rows, 0 as _);
+                state.backing.transfer(
+                    (width, height),
+                    0,
+                    dtype.size_bytes(),
+                    (0, y, width, rows),
+                    bytemuck::cast_slice_mut($values),
+                    false,
+                )?;
+            }};
+        }
+        match data {
+            RasterData::U8(v) => fill!(v),
+            RasterData::I8(v) => fill!(v),
+            RasterData::U16(v) => fill!(v),
+            RasterData::I16(v) => fill!(v),
+            RasterData::U32(v) => fill!(v),
+            RasterData::I32(v) => fill!(v),
+            RasterData::U64(v) => fill!(v),
+            RasterData::I64(v) => fill!(v),
+            RasterData::F32(v) => fill!(v),
+            RasterData::F64(v) => fill!(v),
+        }
+        if let Some(mask) = mask {
+            mask.resize(width * rows, 0);
+            state
+                .mask
+                .as_mut()
+                .context("Staging mask missing")?
+                .transfer((width, height), 0, 1, (0, y, width, rows), mask, false)?;
+        }
+        Ok(true)
+    }
+    #[cfg(not(target_endian = "little"))]
+    fn staged_rows(
+        &self,
+        _y: usize,
+        _rows: usize,
+        _data: &mut RasterData,
+        _mask: Option<&mut Vec<u8>>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     pub fn encode(
         &self,
         path: &Path,
         cog: bool,
         opts: &RasterCreationOptions,
         workers: usize,
+    ) -> Result<()> {
+        let context = terrio::ExecutionContext::new(workers)?;
+        self.encode_in(path, cog, opts, &context)
+    }
+    pub fn encode_in(
+        &self,
+        path: &Path,
+        cog: bool,
+        opts: &RasterCreationOptions,
+        context: &terrio::ExecutionContext,
     ) -> Result<()> {
         let (header, has_mask, block) = {
             let s = self.state.lock().unwrap();
@@ -546,15 +617,29 @@ impl Raster {
             overview_resampling: opts.value("OVERVIEW_RESAMPLING").map(str::to_owned),
             ..Default::default()
         };
-        let context = terrio::ExecutionContext::new(workers)?;
         context.run(|| -> Result<()> {
             let mut writer = terrio::GeoTiffWriter::create(
                 path.to_str().context("Output path is not UTF-8")?,
                 &header,
                 &options,
             )?;
+            let mut reusable = RasterData::new_filled(header.raster.data_type, 0, 0.);
+            let mut reusable_mask = Vec::new();
             for y in (0..header.raster.rows).step_by(512) {
                 let rows = (header.raster.rows - y).min(512);
+                if self.staged_rows(
+                    y,
+                    rows,
+                    &mut reusable,
+                    has_mask.then_some(&mut reusable_mask),
+                )? {
+                    writer.write_rows(
+                        &reusable,
+                        rows,
+                        has_mask.then_some(reusable_mask.as_slice()),
+                    )?;
+                    continue;
+                }
                 let data = if header.raster.bands == 1 {
                     let size = (header.raster.cols, rows);
                     macro_rules! slab {

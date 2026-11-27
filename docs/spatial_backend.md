@@ -20,6 +20,13 @@ ordinals. The vector adapter preserves source Z/M ordinates; planar scientific
 operations use XY. Temporary raster pixels use bounded tile buffers and sparse
 files, then stream through the COG writer.
 
+Preparation encodes independent COGs in bounded batches using one shared pool.
+The I/O limit and a conservative slab-memory estimate bound each batch. Codec
+workers decrease as I/O coordinators increase, retaining the previous
+worker-plus-caller ceiling. Staging reads reuse typed row buffers. Sampling
+caches geographic row areas only when compensated longitude differences match,
+preserving the geodesic calculation's floating-point inputs.
+
 ## Supported files
 
 Vector inputs are FlatGeobuf and standalone GeoPackage files. A nonempty SQLite

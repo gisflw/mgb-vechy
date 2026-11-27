@@ -118,6 +118,17 @@ impl Dataset {
             .encode(path.as_ref(), driver.name == "COG", options, workers)?;
         Self::open(path)
     }
+    pub(crate) fn create_copy_in<P: AsRef<Path>>(
+        &self,
+        driver: &Driver,
+        path: P,
+        options: &RasterCreationOptions,
+        context: &terrio::ExecutionContext,
+    ) -> Result<Self> {
+        self.raster()?
+            .encode_in(path.as_ref(), driver.name == "COG", options, context)?;
+        Self::open(path)
+    }
     pub fn metadata_item(&self, k: &str, d: &str) -> Option<String> {
         self.raster().ok()?.metadata_item(k, d)
     }

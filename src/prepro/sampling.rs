@@ -164,7 +164,7 @@ pub fn sample_minibasins_with_progress(
         ("hru", &spec.hru),
     ])?;
     let staging = tempfile::tempdir_in(&spec.output_dir)?;
-    let cache_bytes = (budget / 16 * 3).clamp(CACHE_BYTES, 8 * 1024 * MIB);
+    let cache_bytes = (budget / 8).clamp(CACHE_BYTES, 8 * 1024 * MIB);
     let _cache = CacheBudget::with_limit(cache_bytes)?;
     let (grid, minis) = inspect(&spec)?;
     let coordinator = minis
@@ -611,11 +611,18 @@ fn sample_mini(
     areas: &io::CellAreas,
 ) -> Result<MiniResult> {
     let mut accumulator = Accumulator::new(mini.owned_cells);
+    let mut cached_row_start = usize::MAX;
+    let mut cached_areas = vec![None; rasters.block_size];
     for window in mini_windows(mini, rasters.block_size) {
         let Some(blocks) = rasters.read(window, mini.id())? else {
             continue;
         };
         let _cpu = rasters.cpus.acquire()?;
+        if cached_row_start != window.y {
+            cached_row_start = window.y;
+            cached_areas.fill(None);
+        }
+        let area_key = areas.row_area_key(window.x);
         let mut row_area = None;
         for cell in 0..window.width * window.height {
             if blocks[1].value(cell) != Some(mini.id() as f64) {
@@ -626,7 +633,20 @@ fn sample_mini(
             let area = if values[2].is_some() {
                 if areas.is_geographic() {
                     if row_area.is_none_or(|(r, _)| r != row) {
-                        row_area = Some((row, areas.area(window.x, row)?));
+                        let cached = &mut cached_areas[row - window.y];
+                        let area = if let Some(key) = area_key {
+                            match cached {
+                                Some((old_key, value)) if *old_key == key => *value,
+                                _ => {
+                                    let value = areas.area(window.x, row)?;
+                                    *cached = Some((key, value));
+                                    value
+                                }
+                            }
+                        } else {
+                            areas.area(window.x, row)?
+                        };
+                        row_area = Some((row, area));
                     }
                     row_area.unwrap().1
                 } else {
