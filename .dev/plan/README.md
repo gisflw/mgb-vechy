@@ -18,3 +18,10 @@ These documents describe intended capabilities, not frozen reference
 contracts. Unsettled scientific definitions and file details are identified
 in each document. Active implementation plans belong in `.dev/` and are
 removed once applied.
+
+## Dependency maintenance
+
+[Remove vendored spatial dependencies](remove-vendored-spatial-dependencies.md)
+records the remaining upstream capabilities, MGB adaptations, validation gates
+and completion criteria for replacing the local Terrio, Terrio CRS and
+FlatGeobuf source snapshots.
