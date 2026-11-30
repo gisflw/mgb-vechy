@@ -5,9 +5,11 @@ covers changes to Terrio. The separate
 [MGB adaptation plan](remove-vendored-spatial-dependencies.md) owns integration,
 dependency cleanup, vendor deletion and MGB qualification.
 
-The source audit used Terrio
-[`4592b83e6a464908e55ea1ae6f6dbd9d359d62c4`](https://github.com/opengeos/terrio/commit/4592b83e6a464908e55ea1ae6f6dbd9d359d62c4)
-on 2026-11-30. All four initial contributions are merged:
+The implementation base is Terrio
+[`6c3531572e064612ec1de566726ed1f2f0ee9ebf`](https://github.com/opengeos/terrio/commit/6c3531572e064612ec1de566726ed1f2f0ee9ebf).
+On 2026-11-30, `gisflw/terrio:main` fast-forwarded cleanly from `4acaa5b`
+to that official revision. Existing feature branches were preserved.
+All four initial contributions are merged:
 [#1417](https://github.com/opengeos/terrio/pull/1417) (startup worker limit),
 [#1418](https://github.com/opengeos/terrio/pull/1418) (null coordinate precision),
 [#1419](https://github.com/opengeos/terrio/pull/1419) (packed mask cache), and
@@ -36,6 +38,24 @@ The nodata diagnosis is currently source-based: a sentinel such as
 `9007199254740993` rounds to `9007199254740992` through `f64`. The first
 contribution establishes the end-to-end regression before changing the code.
 
+## Issue and PR screen (2026-11-30)
+
+No exact nodata-mask duplicate or closure candidate was found in indexed
+issue/PR text. Reuse the native-integer fixtures from
+[#425](https://github.com/opengeos/terrio/pull/425) and cover the public mask API
+introduced by [#1202](https://github.com/opengeos/terrio/pull/1202).
+The vector work extends, rather than replaces, existing signed-ID
+[#1291](https://github.com/opengeos/terrio/pull/1291), indexed FGB
+[#1328](https://github.com/opengeos/terrio/pull/1328), streaming filter
+[#1393](https://github.com/opengeos/terrio/pull/1393), JSON subtype
+[#1405](https://github.com/opengeos/terrio/pull/1405) and ID
+[#1430](https://github.com/opengeos/terrio/pull/1430) behavior.
+Reuse the write benchmark from
+[#1435](https://github.com/opengeos/terrio/pull/1435), which currently excludes
+unindexed FGB. The only open PR found was raster-read benchmarking
+[#1439](https://github.com/opengeos/terrio/pull/1439); preserve its harness.
+Searches do not prove absence of unindexed or unpublished work.
+
 ## Scope and delivery
 
 Run nodata, scoped execution and vector lookup in parallel. The vector-reader
@@ -43,6 +63,13 @@ work owns the shared declared-schema contract; agree that contract before the
 FGB writer implements against it. Reader and writer work can then overlap,
 with the shared schema landing first if the writer depends on its new types.
 Use separate worktrees/build targets and serialize performance measurements.
+Start Sol High workers for nodata, execution and vector reads. Start the writer
+when a slot frees and the reader's compiling schema contract is agreed; stack
+that PR on the contract if necessary and state the dependency explicitly.
+The schema preserves native signedness/types, field metadata and declared
+geometry dimensions separately from the inferred `wbvector::Layer` model.
+Locators remain reader/source scoped; explicit byte and index limits must fail
+before oversized allocations, without claiming constant-memory index sorting.
 
 - [ ] Deliver the nodata mask fix.
 - [ ] Deliver common bounded FGB/GeoPackage lookup with declared metadata.
@@ -59,8 +86,19 @@ allowance. [#623](https://github.com/opengeos/terrio/issues/623) concerns generi
 stored tables, so the vector feature API must not claim to close that whole
 issue. Read current repository guidance before implementation, preserve rules,
 and supply the required GDAL comparisons, tests, bindings/WASM/MSRV checks and
-attribution. Open regular focused PRs with concise behavior/evidence/limitations
-and the requested Sol XHigh disclosure.
+attribution. Open regular focused PRs with concise behavior/evidence/limitations,
+computing environment and accurate model disclosure: this follow-up batch uses
+Sol High; the merged initial batch used Sol XHigh. Do not auto-close #1382 or
+broad trackers when their remaining acceptance criteria are incomplete.
+
+Tooling is restored under `/workspace/terrio-tools`: pre-commit, REUSE, maturin
+and fixture/test tools; Rustfmt, Clippy, MSRV 1.90 and WASM are installed.
+GDAL 3.10.3 is available for independent reference checks (CI uses 3.12.2);
+disclose this difference. Commit hooks reject skip environment overrides and
+run upstream checks. Workers may not weaken policy, tests or lint settings;
+the coordinator reviews all diffs and evidence. Shared filesystem access is
+not a security sandbox. Run full pre-commit, workspace checks and applicable
+GDAL, MSRV, WASM, documentation and binding checks before publication.
 
 No additional optimization contributions are scheduled. MGB will use public
 owned-input rasterization, public transforms, typed-window conversion, the
