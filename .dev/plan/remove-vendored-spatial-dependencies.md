@@ -15,13 +15,13 @@ output schemas and temporary-storage/resource guarantees.
 
 | Area | Decision for MGB |
 | --- | --- |
-| Execution | Replace local Terrio execution contexts with upstream serial/limited scopes and shared writer budgets. Keep stage admission and scheduling in MGB. |
-| Vector reads | Use one public Terrio reader/locator interface for FlatGeobuf and GeoPackage, with lossless coordinates and declared schema/dimensions. Keep MGB's ordinal map; Terrio owns file offsets and signed rowids. |
+| Execution | Use `with_serial_execution` and shared `ThreadBudget::run`. Budgets count callers as well as helpers; map MGB's total admission rather than copying the old codec-worker count. Keep stage scheduling in MGB. |
+| Vector reads | Use `vector::cursor::FeatureCursor`, attribute-only `read_batch` and locator `reread` with `GeometryRead::Decode`. Keep MGB's ordinal map; Terrio owns offsets, signed rowids, schema and stored dimensions. |
 | Raster values and masks | Use public raw typed windows and corrected band-mask reads. Convert buffers locally after exact validity decisions; preserve raw values, alpha/mask precedence, overviews and scale/offset conventions. |
 | Rasterization | Use public rasterization with bounded owned `Layer` inputs. Remove the private borrowed burner and visited-cell implementation; preserve dtype, label order, replace/add and boundary ties. |
 | CRS | Use public transforms and remove the private identity-query dependency. Retain geodesic calculations and only cache areas where the replacement can establish the existing exact reuse conditions. |
 | Caches and codecs | Use upstream's packed mask cache, Zrip decoding and ordinary row/mask writer. Remove expanded-mask caching, the Zefiro fast path, direct raw `f64` placement and grouped mask-packing patches. Keep bounded disk staging and row-buffer reuse through public interfaces. |
-| FlatGeobuf writes | Use Terrio's streaming writer with explicit index choice and fixed schema/Z/M metadata. Its spool already sits beside the output. Remove MGB's FGB parser, writer, property decoder, geometry decoder and direct FlatGeobuf helper patch. |
+| FlatGeobuf writes | Use `FeatureWriter::create_flatgeobuf` with `DeclaredSchema`; choose `FlatGeobufIndex::Required` for ROI and `Disabled` for minis. Its unique spool sits beside the output. Remove MGB's FGB parser, writer, property/geometry decoders and direct FlatGeobuf helper patch. |
 | Dependency sources | Use pinned official Git revisions containing the required capabilities, then published releases when available. Terrio and the direct `terrio-crs` dependency must resolve to the same Cargo source identity. Enable Terrio `geotiff`, `sqlite` and `flatgeobuf`; keep defaults, HTTP and native backends disabled. |
 
 These choices define the implementation. No separate exploratory optimization
@@ -46,6 +46,11 @@ as the workaround.
   with Terrio's common public cursor/locator interface. Keep exact schema, Z/M,
   CRS, counts, filters, original order, attribute-only scans and selected geometry
   rereads; preserve stored coordinates, including polygon closing ordinates.
+  Flatten `ThreadBudget::run`'s admission result explicitly. Project GeoPackage
+  declarations onto the representable FGB schema deliberately: clear SQL-only
+  type/column hints, keep IDs as ordinary attributes where required, and preserve
+  the existing date and dimension conversion policy. Unsupported declaration
+  errors must not silently drop metadata or alter values.
 - [ ] **Migrate raster and CRS adapters.** Replace private nodata helpers, exact-tag
   access and direct `f64` reads with the public typed-read/mask combination.
   Preserve NaN handling, integer precision, casts and overview behavior. Rewire
