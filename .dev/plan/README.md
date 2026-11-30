@@ -23,5 +23,5 @@ removed once applied.
 
 | Plan | Work owned here |
 | --- | --- |
-| [Upstream contributions](upstream-spatial-contributions.md) | Four Terrio capabilities, including shared FGB/GeoPackage I/O. |
+| [Active upstream contributions](../pr/upstream-spatial-contributions.md) | Four Terrio capabilities being implemented, including shared FGB/GeoPackage I/O. |
 | [MGB adaptations and vendor removal](remove-vendored-spatial-dependencies.md) | Public-API adapters, dependency/test/docs cleanup, removal and qualification. |

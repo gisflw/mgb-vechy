@@ -1,8 +1,8 @@
 # Upstream contributions for MGB vendor removal
 
-Status: four contributions merged; four Terrio follow-ups planned. This file
+Status: four contributions merged; four Terrio follow-ups in implementation. This file
 covers changes to Terrio. The separate
-[MGB adaptation plan](remove-vendored-spatial-dependencies.md) owns integration,
+[MGB adaptation plan](../plan/remove-vendored-spatial-dependencies.md) owns integration,
 dependency cleanup, vendor deletion and MGB qualification.
 
 The implementation base is Terrio

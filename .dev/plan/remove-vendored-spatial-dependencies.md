@@ -2,7 +2,7 @@
 
 Status: decided approach; implementation pending. This file covers changes in
 MGB. Contributions to dependency repositories are listed separately in
-[upstream spatial contributions](upstream-spatial-contributions.md).
+[upstream spatial contributions](../pr/upstream-spatial-contributions.md).
 
 The result is a fresh, locked MGB build using official upstream dependencies,
 with no `vendor/`, local dependency patches, private-source inclusions or
