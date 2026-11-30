@@ -57,14 +57,13 @@ as the workaround.
   fixed schema and declared Z/M. Preserve order, spool placement and cleanup.
   Count index/offset arrays, finalization and any schema-reencoding buffers.
   Retain the block-cache lock, resizing, poison recovery and restoration. Account
-  for raw
-  and converted buffers, owned geometries/backgrounds, decoder scratch and
+  for raw and converted buffers, owned geometries/backgrounds, decoder scratch and
   concurrent encoders; preserve admission before processing and publication.
 - [ ] **Switch dependencies and tests.** Select official Terrio/Terrio CRS sources
   and update `Cargo.lock`, including transitive FlatGeobuf. Compile the cross-crate
   CRS conversion and inspect source identity/duplication. Remove direct production
-  `flatgeobuf`,
-  `flatbuffers` and `geozero` dependencies and the FGB-only processor bridge.
+  `flatgeobuf`, `flatbuffers` and `geozero` dependencies and the FGB-only processor
+  bridge.
   Retain official dev dependencies only for independent fixture inspection.
   Replace `tests/zstandard.rs`'s private-source inclusion with public
   TIFF/codec framing, bounds and corrupt-input tests. Update spatial fixtures
@@ -76,8 +75,10 @@ as the workaround.
   attribution and historical reports/checksums, including their historical paths.
 
 Commit each buildable migration checkpoint with its affected checks. Upstream
-work and independent adapters can proceed in separate worktrees; final MGB
-qualification uses accepted official sources containing all required changes.
+work and independent adapters can proceed in separate worktrees once their API
+contracts are agreed. Baseline/fixture preparation can start immediately. Final
+dependency selection, vendor deletion and complete qualification follow combined
+integration using accepted official sources containing all required changes.
 
 ## Acceptance and completion
 

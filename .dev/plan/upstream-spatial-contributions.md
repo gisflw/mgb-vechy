@@ -38,6 +38,12 @@ contribution establishes the end-to-end regression before changing the code.
 
 ## Scope and delivery
 
+Run nodata, scoped execution and vector lookup in parallel. The vector-reader
+work owns the shared declared-schema contract; agree that contract before the
+FGB writer implements against it. Reader and writer work can then overlap,
+with the shared schema landing first if the writer depends on its new types.
+Use separate worktrees/build targets and serialize performance measurements.
+
 - [ ] Deliver the nodata mask fix.
 - [ ] Deliver common bounded FGB/GeoPackage lookup with declared metadata.
 - [ ] Deliver scoped worker budgets, including shared-writer semantics. Two
