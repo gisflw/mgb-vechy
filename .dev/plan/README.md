@@ -21,7 +21,7 @@ removed once applied.
 
 ## Dependency maintenance
 
-[Remove vendored spatial dependencies](remove-vendored-spatial-dependencies.md)
-records the complete task checklist, patch dispositions, upstream capabilities,
-MGB adaptations, dependency/test/documentation cleanup and final qualification
-for removing all local Terrio, Terrio CRS and FlatGeobuf source snapshots.
+| Plan | Work owned here |
+| --- | --- |
+| [Upstream contributions](upstream-spatial-contributions.md) | Three Terrio capabilities and one FlatGeobuf change. |
+| [MGB adaptations and vendor removal](remove-vendored-spatial-dependencies.md) | Public-API adapters, dependency/test/docs cleanup, removal and qualification. |
