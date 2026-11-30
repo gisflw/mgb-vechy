@@ -71,6 +71,15 @@ geometry dimensions separately from the inferred `wbvector::Layer` model.
 Locators remain reader/source scoped; explicit byte and index limits must fail
 before oversized allocations, without claiming constant-memory index sorting.
 
+The execution audit found one dependency boundary: locked `jpeg-decoder` 0.3.2
+has no public serial selector, and disabling Rayon selects its own OS workers.
+The scoped-budget PR must preserve unrestricted decoding and return an explicit
+unsupported error before that fallback under a hard scope; it may not silently
+exceed the budget. Baseline JPEG uses Terrio's own decoder. Full MGB codec
+equivalence additionally requires a public serial/budget-aware dependency path
+for affected fallback JPEGs; record and resolve that concrete follow-up before
+vendor deletion. A new pool or retained vendor patch is not the solution.
+
 - [ ] Deliver the nodata mask fix.
 - [ ] Deliver common bounded FGB/GeoPackage lookup with declared metadata.
 - [ ] Deliver scoped worker budgets, including shared-writer semantics. Two

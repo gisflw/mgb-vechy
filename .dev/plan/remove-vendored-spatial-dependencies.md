@@ -52,6 +52,9 @@ as the workaround.
   both rasterization paths and the CRS wrapper. Preserve bounded staging,
   single/multiband writes, masks, COG tiling/compression, units and metadata;
   update flush/close and error paths for the public writer interfaces.
+  Resolve the scoped JPEG fallback limitation identified in the upstream plan
+  before claiming codec equivalence; an opt-in unsupported error is not a
+  completed replacement for an input that MGB previously decoded.
 - [ ] **Migrate vector writing and memory accounting.** Use Terrio's FGB writer
   on staged output paths; request indexed ROI and unindexed mini outputs with
   fixed schema and declared Z/M. Preserve order, spool placement and cleanup.
