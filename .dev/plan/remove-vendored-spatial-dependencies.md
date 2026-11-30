@@ -6,21 +6,23 @@ MGB. Contributions to dependency repositories are listed separately in
 
 The result is a fresh, locked MGB build using official upstream dependencies,
 with no `vendor/`, local dependency patches, private-source inclusions or
-maintained custom fork. Keep current public APIs, CLI flags, input support,
-scientific contracts, output schemas and temporary-storage/resource guarantees.
+maintained custom fork. Terrio owns both FlatGeobuf and GeoPackage I/O;
+FlatGeobuf remains a transitive dependency, not an MGB production interface.
+Keep current public APIs, CLI flags, input support, scientific contracts,
+output schemas and temporary-storage/resource guarantees.
 
 ## Decisions
 
 | Area | Decision for MGB |
 | --- | --- |
 | Execution | Replace local Terrio execution contexts with upstream serial/limited scopes and shared writer budgets. Keep stage admission and scheduling in MGB. |
-| GeoPackage | Use upstream streaming schema plus the new bounded lookup interface. Keep MGB's ordinal-to-locator map and signed physical rowids distinct. |
+| Vector reads | Use one public Terrio reader/locator interface for FlatGeobuf and GeoPackage, with lossless coordinates and declared schema/dimensions. Keep MGB's ordinal map; Terrio owns file offsets and signed rowids. |
 | Raster values and masks | Use public raw typed windows and corrected band-mask reads. Convert buffers locally after exact validity decisions; preserve raw values, alpha/mask precedence, overviews and scale/offset conventions. |
 | Rasterization | Use public rasterization with bounded owned `Layer` inputs. Remove the private borrowed burner and visited-cell implementation; preserve dtype, label order, replace/add and boundary ties. |
 | CRS | Use public transforms and remove the private identity-query dependency. Retain geodesic calculations and only cache areas where the replacement can establish the existing exact reuse conditions. |
 | Caches and codecs | Use upstream's packed mask cache, Zrip decoding and ordinary row/mask writer. Remove expanded-mask caching, the Zefiro fast path, direct raw `f64` placement and grouped mask-packing patches. Keep bounded disk staging and row-buffer reuse through public interfaces. |
-| FlatGeobuf | Use the upstream writer's new spool-location interface. Keep MGB's schema, dimensions, index selection, feature order and random-offset adapter. Drop the local HTTP-only helper patch and verify the official HTTP-disabled build. |
-| Dependency sources | Use pinned official Git revisions containing the required capabilities, then published releases when available. Terrio and the direct `terrio-crs` dependency must resolve to the same Cargo source identity. Keep default/HTTP/native backend features disabled as currently required. |
+| FlatGeobuf writes | Use Terrio's streaming writer with explicit index choice and fixed schema/Z/M metadata. Its spool already sits beside the output. Remove MGB's FGB parser, writer, property decoder, geometry decoder and direct FlatGeobuf helper patch. |
+| Dependency sources | Use pinned official Git revisions containing the required capabilities, then published releases when available. Terrio and the direct `terrio-crs` dependency must resolve to the same Cargo source identity. Enable Terrio `geotiff`, `sqlite` and `flatgeobuf`; keep defaults, HTTP and native backends disabled. |
 
 These choices define the implementation. No separate exploratory optimization
 projects are planned. If a choice fails a scientific, resource or performance
@@ -40,24 +42,31 @@ as the workaround.
   `ExecutionContext`, decode-context and shared encoder-context calls across
   `src/spatial/`, preparation and raster I/O. Connect upstream scopes to MGB's
   worker-plus-caller admission without global environment changes or Rayon
-  global-pool initialization. Replace GeoPackage reader/locator types, keeping
-  schema/subtypes/nullability/width/precision, declared Z/M, CRS, counts, filters,
-  original order, attribute-only scans and selected geometry rereads.
+  global-pool initialization. Replace both format-specific reader implementations
+  with Terrio's common public cursor/locator interface. Keep exact schema, Z/M,
+  CRS, counts, filters, original order, attribute-only scans and selected geometry
+  rereads; preserve stored coordinates, including polygon closing ordinates.
 - [ ] **Migrate raster and CRS adapters.** Replace private nodata helpers, exact-tag
   access and direct `f64` reads with the public typed-read/mask combination.
   Preserve NaN handling, integer precision, casts and overview behavior. Rewire
   both rasterization paths and the CRS wrapper. Preserve bounded staging,
   single/multiband writes, masks, COG tiling/compression, units and metadata;
   update flush/close and error paths for the public writer interfaces.
-- [ ] **Migrate FlatGeobuf and memory accounting.** Select the upstream spool
-  constructor and preserve output-filesystem placement and cleanup. Retain the
-  block-cache lock, resizing, poison recovery and restoration. Account for raw
+- [ ] **Migrate vector writing and memory accounting.** Use Terrio's FGB writer
+  on staged output paths; request indexed ROI and unindexed mini outputs with
+  fixed schema and declared Z/M. Preserve order, spool placement and cleanup.
+  Count index/offset arrays, finalization and any schema-reencoding buffers.
+  Retain the block-cache lock, resizing, poison recovery and restoration. Account
+  for raw
   and converted buffers, owned geometries/backgrounds, decoder scratch and
   concurrent encoders; preserve admission before processing and publication.
-- [ ] **Switch dependencies and tests.** Update Terrio, Terrio CRS and FlatGeobuf
-  sources together with `Cargo.lock`; compile the cross-crate CRS conversion
-  and inspect source identity/duplication. Align direct `flatbuffers`/`geozero`
-  types. Replace `tests/zstandard.rs`'s private-source inclusion with public
+- [ ] **Switch dependencies and tests.** Select official Terrio/Terrio CRS sources
+  and update `Cargo.lock`, including transitive FlatGeobuf. Compile the cross-crate
+  CRS conversion and inspect source identity/duplication. Remove direct production
+  `flatgeobuf`,
+  `flatbuffers` and `geozero` dependencies and the FGB-only processor bridge.
+  Retain official dev dependencies only for independent fixture inspection.
+  Replace `tests/zstandard.rs`'s private-source inclusion with public
   TIFF/codec framing, bounds and corrupt-input tests. Update spatial fixtures
   and Jacui adapters. Remove unused codec/dev dependencies, shims and trial pins.
 - [ ] **Delete and document.** Remove all three vendor snapshots, their source
@@ -74,7 +83,8 @@ qualification uses accepted official sources containing all required changes.
 
 - [ ] **Behavior and resource checks:** cover typed nodata/alpha/masks and large
   strips; geometry ties, ordering and dimensions; CRS bits, units, ellipsoid,
-  area reuse and 3D reporting; rowids and empty/multiple layers; codec bounds,
+  area reuse and 3D reporting; vector schema, ring closure, declared M/Z, index
+  choice and ordering, rowids and empty/multiple layers; codec bounds,
   corruption and fallback; one/many workers, concurrent writers, nesting/fork
   where applicable, errors/panics, cache retirement/restoration, low-memory
   rejection, temporary placement, overwrite cleanup and publication rollback.

@@ -23,5 +23,5 @@ removed once applied.
 
 | Plan | Work owned here |
 | --- | --- |
-| [Upstream contributions](upstream-spatial-contributions.md) | Three Terrio capabilities and one FlatGeobuf change. |
+| [Upstream contributions](upstream-spatial-contributions.md) | Four Terrio capabilities, including shared FGB/GeoPackage I/O. |
 | [MGB adaptations and vendor removal](remove-vendored-spatial-dependencies.md) | Public-API adapters, dependency/test/docs cleanup, removal and qualification. |

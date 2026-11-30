@@ -1,7 +1,7 @@
 # Upstream contributions for MGB vendor removal
 
-Status: four contributions merged; four follow-ups planned. This file covers
-changes to dependency repositories. The separate
+Status: four contributions merged; four Terrio follow-ups planned. This file
+covers changes to Terrio. The separate
 [MGB adaptation plan](remove-vendored-spatial-dependencies.md) owns integration,
 dependency cleanup, vendor deletion and MGB qualification.
 
@@ -21,9 +21,16 @@ Git pins until releases contain the required changes.
 | Repository / contribution | Implementation decision | Acceptance evidence |
 | --- | --- | --- |
 | **Terrio: exact integer nodata masks** | Fix the existing public mask path to use native Int64/UInt64 nodata metadata before floating conversion. Reuse internal exact-tag handling; do not add a new raw-read API or export MGB helper functions. | Start with a failing GDAL regression for adjacent signed/unsigned values beyond 2^53. Cover ordinary/resampled/overview masks, metadata overrides, Float32 rounding, NaN, fractional/out-of-range nodata and explicit-mask precedence. |
-| **Terrio: bounded GeoPackage feature lookup** | Expose stable lookup and geometry-optional scans over the existing page reader. Reuse public streaming headers/field types. Preserve physical signed rowids separately from scan ordinals and expose declared Z/M for empty layers too. | Sparse/negative IDs, no rowid alias, multiple/empty layers, overflow pages, omitted/selected geometry, schema fidelity, ordering, bounded memory and documented locator/snapshot lifetime. |
+| **Terrio: bounded vector lookup and declared metadata** | Give FlatGeobuf and GeoPackage a common public cursor/opaque-locator interface with geometry-optional, lossless reads. Keep byte offsets/physical rowids inside Terrio. Expose original field types/subtypes, width/precision/nullability and declared Z/M, including empty layers. Reuse existing exact geometry decoding. | Indexed/unindexed FGB; sparse/negative SQLite IDs and no rowid alias; multiple/empty layers, overflow/truncated records, exact numeric values, closing coordinates/Z/M, omitted/selected geometry, order, bounded memory and locator/snapshot lifetime. |
 | **Terrio: scoped worker budgets** | Add serial/limited scopes using Terrio's existing fork-safe pool, with a shareable budget for concurrent COG writers. Preserve MGB's total worker-plus-caller admission. Do not port MGB's owned pool or rely on a `NUM_THREADS` string. | Nesting, error/panic restoration, decoder/copier/codec/background inheritance, concurrent callers/writers, occupied pool and fork cases, identical outputs and documented counting. Meet upstream's own default-path performance criteria. |
-| **FlatGeobuf Rust crate: per-writer spool placement** | Add a backward-compatible constructor accepting a directory or spool file. Existing constructors keep their defaults; no process-global temporary-directory changes. | Indexed/unindexed output, staging-filesystem placement with unusable ambient temporary storage, schema/dimension fidelity, cleanup and errors. |
+| **Terrio: explicit FlatGeobuf output contract** | Extend the streaming writer with index policy and fixed declared schema, field metadata and Z/M preservation. Keep the existing adjacent spool. Preserve defaults for other users; MGB explicitly requests indexed ROI and unindexed minis. | Indexed/unindexed order and header flags; Short/Float/Bool/Json, width/precision/nullability and nulls; Z/M/ZM and empty layers; round-trip coordinates; bounded payload/index/reencoding memory; spool collisions, cleanup, disk errors and staged publication. |
+
+Terrio already creates its FGB spool as `<output>.terrio-features`, so no separate
+FlatGeobuf-crate spool contribution is needed. The actual gaps are public random
+access and metadata, and writer control/fidelity: current writing auto-selects
+an index, emits no M, and does not preserve all declared column properties.
+Its normal FGB decoder also normalizes polygon closure; the new lossless reader
+must preserve stored coordinates rather than relying on geometry equivalence.
 
 The nodata diagnosis is currently source-based: a sentinel such as
 `9007199254740993` rounds to `9007199254740992` through `f64`. The first
@@ -32,18 +39,18 @@ contribution establishes the end-to-end regression before changing the code.
 ## Scope and delivery
 
 - [ ] Deliver the nodata mask fix.
-- [ ] Deliver bounded GeoPackage lookup.
+- [ ] Deliver common bounded FGB/GeoPackage lookup with declared metadata.
 - [ ] Deliver scoped worker budgets, including shared-writer semantics. Two
   commits/PRs are acceptable if the scoped API must land before budget sharing;
   MGB integration still requires both capabilities.
-- [ ] Deliver FlatGeobuf spool placement in its own repository.
+- [ ] Deliver the explicit FlatGeobuf output contract in Terrio.
 - [ ] Resolve each contribution's checks/reviews and record the accepted official
   revision or released version. Use independent worktrees where work is independent.
 
 Use [#1382](https://github.com/opengeos/terrio/issues/1382) for scoped execution;
 its strict no-default-regression criterion remains separate from MGB's 10%
 allowance. [#623](https://github.com/opengeos/terrio/issues/623) concerns generic
-stored tables, so the GeoPackage feature API must not claim to close that whole
+stored tables, so the vector feature API must not claim to close that whole
 issue. Read current repository guidance before implementation, preserve rules,
 and supply the required GDAL comparisons, tests, bindings/WASM/MSRV checks and
 attribution. Open regular focused PRs with concise behavior/evidence/limitations
