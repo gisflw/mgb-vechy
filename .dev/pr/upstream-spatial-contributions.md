@@ -1,7 +1,8 @@
 # Upstream contributions for MGB vendor removal
 
-Status: the initial four contributions are merged; the follow-up batch is in
-fork review and final combined validation. This file owns dependency contributions.
+Status: the initial four contributions are merged; the follow-up batch is
+implemented, pushed and in fork review, with local qualification below.
+This file owns dependency contributions.
 The [MGB adaptation plan](../plan/remove-vendored-spatial-dependencies.md) owns
 our adapters, dependency selection, vendor deletion and scientific qualification.
 
@@ -10,7 +11,7 @@ our adapters, dependency selection, vendor deletion and scientific qualification
 | Contribution | Public contract and scope | Fork review |
 | --- | --- | --- |
 | Exact integer nodata masks | Native Int64/UInt64 comparison before floating conversion, including resampling and empty fills; preserve override and explicit-mask precedence. | [#5](https://github.com/gisflw/terrio/pull/5), `881100d` |
-| Bounded vector lookup | `vector::cursor::FeatureCursor`, geometry-optional batches and source-scoped locator rereads; declared schema, signed physical IDs and exact stored XYZM coordinates. | [#7](https://github.com/gisflw/terrio/pull/7), `e2ea87d` |
+| Bounded vector lookup | `vector::cursor::FeatureCursor`, geometry-optional batches and source-scoped locator rereads; declared schema, signed physical IDs and exact stored XYZM coordinates. | [#7](https://github.com/gisflw/terrio/pull/7), `e3003b0` |
 | Explicit FlatGeobuf output | `FeatureWriter::create_flatgeobuf` with `DeclaredSchema` and `FlatGeobufIndex::{Auto,Required,Disabled}`; native fields/ZM, adjacent unique spool and staged publication. | [#6](https://github.com/gisflw/terrio/pull/6), `d22d45b` |
 | Scoped execution | `with_serial_execution`, `with_thread_limit` and shareable `ThreadBudget::run`; caller-plus-helper admission using the existing fork-safe pool. | [#8](https://github.com/gisflw/terrio/pull/8), `f1b7540` |
 
@@ -77,8 +78,10 @@ GDAL 3.10.3; upstream CI uses 3.12.2. Host: Debian 13, Linux x86_64, Xeon w3-253
 release artifacts, fixed affinity, warmups, alternating samples and an exclusive
 quiet window; builds do not overlap timing.
 
-All 24 merge orders against `cb7c709` are clean and produce the same source tree,
-`793af722482baadeb2597b4c09d9ed1c12cbb86f`, matching the actual local integration.
+All 24 ordinary and 24 squash merge orders against `cb7c709` are clean and
+produce the same source tree, `451ddddef8e05b7cc5070c40e83858c018ed4071`, matching
+the actual local integration. A declaration-layout correction in `e3003b0`
+resolved the squash-only shared-schema conflict without changing the API.
 The final execution matrix has 21/21 exact cases, median timing change +0.39%
 and geometric mean +0.21%. Six targeted 31-pair checks did not reproduce slower
 default execution. Matched two-slot full reads improved 2.61%; the overlap case
@@ -91,6 +94,22 @@ and `flatgeobuf` enabled. A standalone public-API example exercises shared
 two-slot execution, 3,221 FGB attribute scans/locator rereads, 176 GeoPackage
 rows, declared unindexed output and exact UInt64 masks. Independent GDAL checks
 match all 3,221 output rows' attributes, stored geometry bytes, order and CRS.
+
+The final combined main library passed 3,017 tests with default concurrency.
+Complete default-concurrency workspace qualification remains limited by observed
+GRIB block-cache and CRS cached-warning test failures. The GRIB test passed ten
+isolated runs and the normal combined rerun; its exact evicting interleaving is
+unproven. The CRS failure reproduced in the unchanged 0.3.0 component, whose
+cache-reset tests can invalidate the cached refusal. Preserve both failing logs
+and `integration-parallel-investigation.md`; do not claim parallel CI is green.
+The complete final workspace passed with `RUST_TEST_THREADS=1`: 5,098 reported
+passes, 62 ignored and no failures. All assertions and each test's internal
+writer/pool/fork concurrency remain enabled. Final formatting, workspace Clippy,
+full pre-commit, REUSE and warning-denying Rustdoc passed. No test, cache
+implementation, hook or CI policy was weakened. Fork Actions report no runs;
+the PR descriptions distinguish these local results from upstream CI.
+The enabled production dependency graph for the minimal feature set contains
+no GDAL/GEOS packages. Fresh MGB linkage qualification remains in its own plan.
 
 Important limits remain explicit:
 
