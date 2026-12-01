@@ -1,8 +1,8 @@
 # Terrio final code and performance review
 
 Status: final source review, local correctness and controlled performance checks
-complete. All four regular fork PRs are updated; upstream approval and CI remain
-separate gates. See
+complete. All four regular upstream PRs are open (#1446, #1447, #1448 and #1450);
+upstream approval and CI remain separate gates. See
 [delivery plan](upstream-spatial-contributions.md) for contribution ownership and
 the separate MGB vendor-removal work.
 
@@ -162,13 +162,17 @@ broader acceptance tracker. The weak #623 reference was removed: that issue
 asks for raw GeoPackage catalog/extension tables, not feature-layer cursors.
 The broader lifecycle audit #1402 also remains open.
 
-All four are ready to open upstream against current `cb7c709`; approval and CI
-remain merge gates. New open NetCDF PR #1443 requires coordination with our
+All four were submitted upstream against current `cb7c709` following user
+approval; their branch heads and reviewed bodies were verified after creation.
+Approval and CI remain merge gates. The overlap screen found NetCDF #1443
+conflicts with our
 execution branch: `docs/testing.md`, `python/python/terrio/__init__.py` and
 `python/python/terrio/_terrio.pyi` conflict in read-only merge analysis. The
 other open PRs (#1441, #1442 and #1445) merge cleanly with each feature branch
 and the combined tree. Preserve `pr-body-open-pr-overlap.json`; no source was
-changed to preempt these unmerged contributions.
+changed to preempt these unmerged contributions. The user owns NetCDF work with
+another agent; no NetCDF follow-up is assigned here. No additional local tests
+were run during submission.
 
 MGB changes in this review are these development documents only. Its required
 formatting, warning-denying all-target Clippy and locked all-target tests passed;

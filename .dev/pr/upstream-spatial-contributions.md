@@ -1,27 +1,29 @@
 # Upstream contributions for MGB vendor removal
 
 Status: the initial four contributions are merged; the follow-up batch is
-implemented, pushed and in fork review, with local qualification below.
+submitted as four regular upstream PRs, with local qualification below.
 This file owns dependency contributions.
 The [MGB adaptation plan](../plan/remove-vendored-spatial-dependencies.md) owns
 our adapters, dependency selection, vendor deletion and scientific qualification.
 
 ## Delivery decisions
 
-| Contribution | Public contract and scope | Fork review |
+| Contribution | Public contract and scope | Upstream review |
 | --- | --- | --- |
-| Exact integer nodata masks | Native Int64/UInt64 comparison before floating conversion, including resampling and empty fills; preserve override and explicit-mask precedence. | [#5](https://github.com/gisflw/terrio/pull/5), `d72d4da` |
-| Bounded vector lookup | `vector::cursor::FeatureCursor`, geometry-optional batches and source-scoped locator rereads; declared schema, signed physical IDs and exact stored XYZM coordinates. | [#7](https://github.com/gisflw/terrio/pull/7), `e3003b0` |
-| Explicit FlatGeobuf output | `FeatureWriter::create_flatgeobuf` with `DeclaredSchema` and `FlatGeobufIndex::{Auto,Required,Disabled}`; native fields/ZM, adjacent unique spool and staged publication. | [#6](https://github.com/gisflw/terrio/pull/6), `d22d45b` |
-| Scoped execution | `with_serial_execution`, `with_thread_limit` and shareable `ThreadBudget::run`; caller-plus-helper admission using the existing fork-safe pool. | [#8](https://github.com/gisflw/terrio/pull/8), `57e976e` |
+| Exact integer nodata masks | Native Int64/UInt64 comparison before floating conversion, including resampling and empty fills; preserve override and explicit-mask precedence. | [#1446](https://github.com/opengeos/terrio/pull/1446), `d72d4da` |
+| Bounded vector lookup | `vector::cursor::FeatureCursor`, geometry-optional batches and source-scoped locator rereads; declared schema, signed physical IDs and exact stored XYZM coordinates. | [#1448](https://github.com/opengeos/terrio/pull/1448), `e3003b0` |
+| Explicit FlatGeobuf output | `FeatureWriter::create_flatgeobuf` with `DeclaredSchema` and `FlatGeobufIndex::{Auto,Required,Disabled}`; native fields/ZM, adjacent unique spool and staged publication. | [#1447](https://github.com/opengeos/terrio/pull/1447), `d22d45b` |
+| Scoped execution | `with_serial_execution`, `with_thread_limit` and shareable `ThreadBudget::run`; caller-plus-helper admission using the existing fork-safe pool. | [#1450](https://github.com/opengeos/terrio/pull/1450), `57e976e` |
+
+The fork review copies remain #5, #7, #6 and #8 respectively.
 
 Each contribution has its own worktree. Reader and writer
 share the exact schema-foundation commit `59876e6`; ordinary merges deduplicate
 it. No MGB private implementation was copied into Terrio. No feature PR edits
 the changelog, dependency lock, check policy or CI rules. Hooks remain enabled;
 workers cannot use skip overrides. Shared filesystem access is not a sandbox.
-Open regular PRs in our fork for review; upstream submission and merging are
-separate actions. Descriptions state the user benefits, evidence, limitations
+The upstream PRs were opened with user approval on 2026-12-01; merging remains
+a separate action. Descriptions state the user benefits, evidence, limitations
 and computing environment. Omit model attribution and cross-PR references.
 
 The implementation and performance baseline is official Terrio
@@ -40,12 +42,12 @@ vector API; scoped execution directly advances open issue #1382 without
 completing its acceptance matrix. Searches cannot establish the absence of
 unpublished work.
 
-Upstream now has open PRs #1441 (CRS), #1442 (JP2), #1443 (NetCDF) and #1445
-(warp alpha). Read-only merge analysis found clean merges with each of the
+Before submission, the overlap screen inspected open PRs #1441 (CRS), #1442
+(JP2), #1443 (NetCDF) and #1445 (warp alpha). Read-only merge analysis found clean merges with each of the
 first, second and fourth. NetCDF #1443 conflicts with our scoped-execution
 branch in `docs/testing.md` and the Python `__init__.py`/`_terrio.pyi` additions.
-Both remain clean against current main; reconcile those additions in whichever
-lands later. This is submission coordination, not a duplicate implementation.
+Both remain clean against current main. The user is handling NetCDF with another
+agent; no NetCDF follow-up is assigned here. This is not a duplicate implementation.
 
 - Nodata extends native-integer handling from
   [#425](https://github.com/opengeos/terrio/pull/425) through the mask API from
