@@ -146,6 +146,30 @@ and CRS cache tests; the CRS failure reproduced in the unchanged component.
 These limits remain visible. JPEG fallback support and the MGB adaptation/
 scientific gates still precede complete vendor removal.
 
+## Submission wording and current issue screen
+
+The submission review simplified all four fork bodies: changelog paragraph
+first, then supported scope, local validation, a small performance summary and
+the computing environment. Large workspace-pass counts and secondary audit
+details stay in this report. The execution body distinguishes Rust/Python
+scopes from CLI/MCP child-command environment controls and explicitly discloses
+that the complete optional-GDAL real-data suite was not run. No additional
+tests or builds were run for this wording review.
+
+No direct issue or duplicate PR was found for the nodata or vector APIs.
+Execution is labelled **Part of opengeos/terrio#1382**, without closing the
+broader acceptance tracker. The weak #623 reference was removed: that issue
+asks for raw GeoPackage catalog/extension tables, not feature-layer cursors.
+The broader lifecycle audit #1402 also remains open.
+
+All four are ready to open upstream against current `cb7c709`; approval and CI
+remain merge gates. New open NetCDF PR #1443 requires coordination with our
+execution branch: `docs/testing.md`, `python/python/terrio/__init__.py` and
+`python/python/terrio/_terrio.pyi` conflict in read-only merge analysis. The
+other open PRs (#1441, #1442 and #1445) merge cleanly with each feature branch
+and the combined tree. Preserve `pr-body-open-pr-overlap.json`; no source was
+changed to preempt these unmerged contributions.
+
 MGB changes in this review are these development documents only. Its required
 formatting, warning-denying all-target Clippy and locked all-target tests passed;
 scientific products and source code were not changed. Validation logs are

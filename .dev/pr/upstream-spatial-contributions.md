@@ -34,10 +34,18 @@ the comparison baseline remains explicit. Existing feature branches are retained
 
 ## Issue and PR screen
 
-The delegate-research screen, refreshed on 2026-12-01, found no duplicate open
-PRs or dedicated open issues for these four scopes. Upstream had no open PRs
-after [release #1440](https://github.com/opengeos/terrio/pull/1440) merged.
-Searches cannot establish the absence of unpublished work.
+The delegate-research screen, refreshed on 2026-12-01 for submission wording,
+found no duplicate open PR. No direct issue was found for nodata or either
+vector API; scoped execution directly advances open issue #1382 without
+completing its acceptance matrix. Searches cannot establish the absence of
+unpublished work.
+
+Upstream now has open PRs #1441 (CRS), #1442 (JP2), #1443 (NetCDF) and #1445
+(warp alpha). Read-only merge analysis found clean merges with each of the
+first, second and fourth. NetCDF #1443 conflicts with our scoped-execution
+branch in `docs/testing.md` and the Python `__init__.py`/`_terrio.pyi` additions.
+Both remain clean against current main; reconcile those additions in whichever
+lands later. This is submission coordination, not a duplicate implementation.
 
 - Nodata extends native-integer handling from
   [#425](https://github.com/opengeos/terrio/pull/425) through the mask API from
@@ -46,9 +54,10 @@ Searches cannot establish the absence of unpublished work.
 - Cursor work preserves signed IDs, indexed FGB and streaming filter behavior
   from [#1291](https://github.com/opengeos/terrio/pull/1291),
   [#1328](https://github.com/opengeos/terrio/pull/1328) and
-  [#1393](https://github.com/opengeos/terrio/pull/1393). Reference
-  [#623](https://github.com/opengeos/terrio/issues/623) without closing its
-  broader stored-table/catalog requirements.
+  [#1393](https://github.com/opengeos/terrio/pull/1393).
+  [#623](https://github.com/opengeos/terrio/issues/623) requests raw stored
+  catalog/extension-table access; the relationship is too weak to include in
+  the feature-layer cursor's PR body. Do not imply it is addressed or closed.
 - Writer work preserves JSON subtype and ID behavior from
   [#1405](https://github.com/opengeos/terrio/pull/1405) and
   [#1430](https://github.com/opengeos/terrio/pull/1430). Existing write benchmarks
@@ -56,8 +65,8 @@ Searches cannot establish the absence of unpublished work.
   or unindexed streaming output; retain their harness.
 - Scoped execution extends the startup limit in
   [#1417](https://github.com/opengeos/terrio/pull/1417). Reference
-  [#1382](https://github.com/opengeos/terrio/issues/1382), keeping its broad
-  performance matrix open. Preserve the lifecycle requirements of
+  [#1382](https://github.com/opengeos/terrio/issues/1382) as a partial contribution,
+  keeping its broad performance matrix open. Preserve the lifecycle requirements of
   [#1402](https://github.com/opengeos/terrio/issues/1402). Upstream's strict
   no-default-regression criterion remains separate from MGB's 10% first-pass gate.
 
