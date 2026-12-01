@@ -9,10 +9,9 @@ The frozen preprocessing reference defines [ROI selection](../../docs/stage1_roi
 The five preprocessing stages are implemented under `mgb::prepro`.
 Two additional capabilities remain planned:
 
-| Capability | Intended result |
-| --- | --- |
+| Capability                    | Intended result                                         |
+| ----------------------------- | ------------------------------------------------------- |
 | [HRU mapping](hru_mapping.md) | HRU classes derived from terrain and land-cover inputs. |
-| [MGB file generation](mgb_files.md) | Final simulation files from attributed mini-basins and model parameters. |
 
 These documents describe intended capabilities, not frozen reference
 contracts. Unsettled scientific definitions and file details are identified
