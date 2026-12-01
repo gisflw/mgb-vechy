@@ -12,7 +12,7 @@ our adapters, dependency selection, vendor deletion and scientific qualification
 | Exact integer nodata masks | Native Int64/UInt64 comparison before floating conversion, including resampling and empty fills; preserve override and explicit-mask precedence. | [#5](https://github.com/gisflw/terrio/pull/5), `881100d` |
 | Bounded vector lookup | `vector::cursor::FeatureCursor`, geometry-optional batches and source-scoped locator rereads; declared schema, signed physical IDs and exact stored XYZM coordinates. | [#7](https://github.com/gisflw/terrio/pull/7), `e2ea87d` |
 | Explicit FlatGeobuf output | `FeatureWriter::create_flatgeobuf` with `DeclaredSchema` and `FlatGeobufIndex::{Auto,Required,Disabled}`; native fields/ZM, adjacent unique spool and staged publication. | [#6](https://github.com/gisflw/terrio/pull/6), `d22d45b` |
-| Scoped execution | `with_serial_execution`, `with_thread_limit` and shareable `ThreadBudget::run`; caller-plus-helper admission using the existing fork-safe pool. | Final validation of `f1b7540`; fork PR pending. |
+| Scoped execution | `with_serial_execution`, `with_thread_limit` and shareable `ThreadBudget::run`; caller-plus-helper admission using the existing fork-safe pool. | [#8](https://github.com/gisflw/terrio/pull/8), `f1b7540` |
 
 Each contribution has its own Sol High worker and worktree. Reader and writer
 share the exact schema-foundation commit `59876e6`; ordinary merges deduplicate
@@ -77,6 +77,21 @@ GDAL 3.10.3; upstream CI uses 3.12.2. Host: Debian 13, Linux x86_64, Xeon w3-253
 release artifacts, fixed affinity, warmups, alternating samples and an exclusive
 quiet window; builds do not overlap timing.
 
+All 24 merge orders against `cb7c709` are clean and produce the same source tree,
+`793af722482baadeb2597b4c09d9ed1c12cbb86f`, matching the actual local integration.
+The final execution matrix has 21/21 exact cases, median timing change +0.39%
+and geometric mean +0.21%. Six targeted 31-pair checks did not reproduce slower
+default execution. Matched two-slot full reads improved 2.61%; the overlap case
+reduced small-read p95 from 16.7 to 5.7 ms while slowing the capped large read
+from 64 to 169 ms. The full matrix in #1382 remains unqualified; these figures
+do not establish MGB's scientific or stage-performance gates.
+
+The final combined source also compiles and runs with only `geotiff`, `sqlite`
+and `flatgeobuf` enabled. A standalone public-API example exercises shared
+two-slot execution, 3,221 FGB attribute scans/locator rereads, 176 GeoPackage
+rows, declared unindexed output and exact UInt64 masks. Independent GDAL checks
+match all 3,221 output rows' attributes, stored geometry bytes, order and CRS.
+
 Important limits remain explicit:
 
 - Cursor sources must be unchanged local regular files; GeoPackage must be
@@ -91,7 +106,12 @@ Important limits remain explicit:
   fallback JPEGs before decoding. Full MGB codec equivalence needs a public
   serial/budget-aware dependency path. This concrete additional contribution
   remains required before vendor removal; a new pool or retained vendor patch
-  does not resolve it. Other hard-scope unsupported backends are documented.
+  does not resolve it. Prior selector request
+  [jpeg-decoder #290](https://github.com/image-rs/jpeg-decoder/issues/290) was
+  closed under that repository's ML policy, without an implemented selector.
+  Use a human maintainer discussion for that repository, or a separately
+  qualified public decoder replacement in Terrio; do not assign an AI patch
+  there. Other hard-scope unsupported backends are documented.
 
 The initial [#1417](https://github.com/opengeos/terrio/pull/1417),
 [#1418](https://github.com/opengeos/terrio/pull/1418),
