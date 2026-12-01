@@ -10,19 +10,19 @@ our adapters, dependency selection, vendor deletion and scientific qualification
 
 | Contribution | Public contract and scope | Fork review |
 | --- | --- | --- |
-| Exact integer nodata masks | Native Int64/UInt64 comparison before floating conversion, including resampling and empty fills; preserve override and explicit-mask precedence. | [#5](https://github.com/gisflw/terrio/pull/5), `881100d` |
+| Exact integer nodata masks | Native Int64/UInt64 comparison before floating conversion, including resampling and empty fills; preserve override and explicit-mask precedence. | [#5](https://github.com/gisflw/terrio/pull/5), `d72d4da` |
 | Bounded vector lookup | `vector::cursor::FeatureCursor`, geometry-optional batches and source-scoped locator rereads; declared schema, signed physical IDs and exact stored XYZM coordinates. | [#7](https://github.com/gisflw/terrio/pull/7), `e3003b0` |
 | Explicit FlatGeobuf output | `FeatureWriter::create_flatgeobuf` with `DeclaredSchema` and `FlatGeobufIndex::{Auto,Required,Disabled}`; native fields/ZM, adjacent unique spool and staged publication. | [#6](https://github.com/gisflw/terrio/pull/6), `d22d45b` |
-| Scoped execution | `with_serial_execution`, `with_thread_limit` and shareable `ThreadBudget::run`; caller-plus-helper admission using the existing fork-safe pool. | [#8](https://github.com/gisflw/terrio/pull/8), `f1b7540` |
+| Scoped execution | `with_serial_execution`, `with_thread_limit` and shareable `ThreadBudget::run`; caller-plus-helper admission using the existing fork-safe pool. | [#8](https://github.com/gisflw/terrio/pull/8), `57e976e` |
 
-Each contribution has its own Sol High worker and worktree. Reader and writer
+Each contribution has its own worktree. Reader and writer
 share the exact schema-foundation commit `59876e6`; ordinary merges deduplicate
 it. No MGB private implementation was copied into Terrio. No feature PR edits
 the changelog, dependency lock, check policy or CI rules. Hooks remain enabled;
 workers cannot use skip overrides. Shared filesystem access is not a sandbox.
 Open regular PRs in our fork for review; upstream submission and merging are
-separate actions. This batch uses GPT-6.2 Sol High; the initial batch used Sol
-XHigh. Descriptions disclose the model and computing environment.
+separate actions. Descriptions state the user benefits, evidence, limitations
+and computing environment. Omit model attribution and cross-PR references.
 
 The implementation and performance baseline is official Terrio
 [`6c353157`](https://github.com/opengeos/terrio/commit/6c3531572e064612ec1de566726ed1f2f0ee9ebf).
@@ -79,9 +79,24 @@ release artifacts, fixed affinity, warmups, alternating samples and an exclusive
 quiet window; builds do not overlap timing.
 
 All 24 ordinary and 24 squash merge orders against `cb7c709` are clean and
-produce the same source tree, `451ddddef8e05b7cc5070c40e83858c018ed4071`, matching
+produce the same source tree, `7e4a99d4e9ef5a8978cf44184b79e023e67d3343`, matching
 the actual local integration. A declaration-layout correction in `e3003b0`
 resolved the squash-only shared-schema conflict without changing the API.
+The final review added `57e976e`, an optional-GDAL regression covering one/two-slot
+refusal, destination preservation and restored unrestricted access. That test,
+three existing GDAL backend regressions, GDAL-enabled Clippy and ordinary commit
+hooks passed. This execution-branch change affects tests only, so its existing
+production-performance measurements remain applicable.
+The expanded [final code/performance review](terrio-final-review.md) also found
+and corrected mask-path costs in `d72d4da`. That production change passed fresh
+correctness, compatibility and idle-host timing checks. All 40 mask controls
+are exact, with paired changes −7.1% to +2.6%; 31-pair Float32 repeats found no
+reproducible slowdown. True default streaming output is byte-identical across
+three fixtures, with changes −5.1% to +1.7%. The review records code reuse,
+large FGB/GeoPackage cursor gains, optional index-policy costs and the initial
+replacement-mode timing discrepancy with its controlled repeats. The complete
+serialized workspace suite was rerun after both corrections on current tree
+`7e4a99d4e9ef5a8978cf44184b79e023e67d3343`.
 The final execution matrix has 21/21 exact cases, median timing change +0.39%
 and geometric mean +0.21%. Six targeted 31-pair checks did not reproduce slower
 default execution. Matched two-slot full reads improved 2.61%; the overlap case
@@ -108,6 +123,12 @@ writer/pool/fork concurrency remain enabled. Final formatting, workspace Clippy,
 full pre-commit, REUSE and warning-denying Rustdoc passed. No test, cache
 implementation, hook or CI policy was weakened. Fork Actions report no runs;
 the PR descriptions distinguish these local results from upstream CI.
+The active upstream ruleset requires approval (including its conditional
+attribution-review policy), ten named CI checks and a squash merge queue.
+Latest fork PRs have no review submissions or unresolved review threads, and
+no workflow runs. Conflict-free merging is verified; full upstream merge
+clearance awaits those approval and CI gates. No repository rule requires the
+removed implementation-model boilerplate in PR descriptions.
 The enabled production dependency graph for the minimal feature set contains
 no GDAL/GEOS packages. Fresh MGB linkage qualification remains in its own plan.
 
